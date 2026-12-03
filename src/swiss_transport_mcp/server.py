@@ -70,7 +70,14 @@ def _build_ext_client() -> TransportAPIClient:
         siri_sx_key=os.environ.get("SIRI_SX_API_KEY"),
         occupancy_key=os.environ.get("OCCUPANCY_API_KEY"),
         formation_key=os.environ.get("FORMATION_API_KEY"),
-        ojp_fare_key=os.environ.get("OJP_FARE_API_KEY"),
+        # OJP Fare is part of OJP 2.0 (/ojp20, root element version="2.0"):
+        # fall back to the OJP keys like the core client does (api_client.py),
+        # because a dedicated OJP_FARE_API_KEY is often not subscribed to /ojp20.
+        ojp_fare_key=(
+            os.environ.get("TRANSPORT_OJP_API_KEY")
+            or os.environ.get("TRANSPORT_API_KEY")
+            or os.environ.get("OJP_FARE_API_KEY")
+        ),
     )
 
 
@@ -1086,9 +1093,9 @@ async def get_ticket_price(
 
     Hinweis: Für verbindliche Preise immer sbb.ch oder den Schalter konsultieren.
     """
-    error = _check_api("OJP Fare Preisauskunft", "OJP_FARE_API_KEY")
-    if error:
-        return error
+    # OJP Fare is part of OJP 2.0: any OJP key may serve it (see _build_ext_client)
+    if not (os.environ.get("OJP_FARE_API_KEY") or os.environ.get("TRANSPORT_OJP_API_KEY") or os.environ.get("TRANSPORT_API_KEY")):
+        return _check_api("OJP Fare Preisauskunft", "OJP_FARE_API_KEY") or "not configured"
 
     client = _get_ext_client()
     dep_time = departure_time if departure_time else None
