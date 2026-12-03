@@ -19,6 +19,7 @@ ACHTUNG: Das Preissystem ist komplex (Halbtax, GA, Zonen, Verbünde).
 Die API liefert den regulären Preis. Rabatte sind nicht immer abgebildet.
 """
 
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime
 
@@ -61,9 +62,15 @@ async def get_fare_info(
     """
     if departure_time is None:
         departure_time = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    else:
+        # OJP 2.0 wants full ISO seconds; the tool doc allows YYYY-MM-DDTHH:MM
+        departure_time = re.sub(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})$", r"\1:00", departure_time)
 
     # Schritt 1: Trip anfragen (Routenberechnung)
-    trip_xml = _build_trip_request(origin, destination, departure_time, requestor_ref)
+    try:
+        trip_xml = _build_trip_request(origin, destination, departure_time, requestor_ref)
+    except ValueError as e:
+        return f"⚠️ {e}"
 
     try:
         trip_response = await client.post_xml(
@@ -187,7 +194,7 @@ def _build_trip_request(origin: str, destination: str, dep_time: str, requestor_
                 </Destination>
                 <Params>
                     <NumberOfResults>1</NumberOfResults>
-                    <UseRealtimeData>false</UseRealtimeData>
+                    <UseRealtimeData>none</UseRealtimeData>  <!-- OJP 2.0 enum (full|minimal|none); boolean false is 1.0-only and fails deserialization -->
                 </Params>
             </OJPTripRequest>
         </siri:ServiceRequest>
