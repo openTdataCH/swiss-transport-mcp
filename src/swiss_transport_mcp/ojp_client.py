@@ -341,6 +341,23 @@ def parse_stop_event_response(xml_text: str) -> list[dict[str, Any]]:
         if train_num:
             ev["train_number"] = train_num
 
+        # Service refs — chain into formation / occupancy / disruptions.
+        service = _find(result, ".//Service")
+        if service is not None:
+            for src_path, key in (
+                (".//JourneyRef", "journey_ref"),
+                (".//siri:LineRef", "line_ref"),
+                (".//OperatorRef", "operator_ref"),
+                (".//OperatingDayRef", "operating_day"),
+                (".//ProductCategory/Name/Text", "product_category"),
+            ):
+                val = _text(service, src_path)
+                if val:
+                    ev[key] = val
+            amenities = _parse_attributes(service)
+            if amenities:
+                ev["amenities"] = amenities
+
         # Departure/arrival from ThisCall
         call_at = _find(result, ".//ThisCall/CallAtStop")
         if call_at is not None:
@@ -362,6 +379,35 @@ def parse_stop_event_response(xml_text: str) -> list[dict[str, Any]]:
                     ev["platform_changed"] = True
             elif platform:
                 ev["platform"] = platform
+
+            # Live occupancy per fare class (present by default in OJP 2.0),
+            # quay accessibility (NameSuffix) and call attributes — all
+            # previously dropped.
+            call_data = _parse_call(call_at)
+            occ = call_data.get("occupancy")
+            if occ:
+                ev["occupancy"] = occ
+            acc = call_data.get("accessibility")
+            if acc:
+                ev["accessibility"] = acc
+            attrs = call_data.get("attributes")
+            if attrs:
+                ev["attributes"] = attrs
+            ref = call_data.get("stop_point_ref")
+            if ref:
+                ev["stop_point_ref"] = ref
+
+        # Onward calls (next stops of the journey) — the template now sends
+        # IncludeOnwardCalls=true; cap the list to keep payloads small.
+        onward = []
+        for onward_call in _findall_iter(result, "OnwardCall"):
+            oc = _parse_call(_find(onward_call, ".//CallAtStop") or onward_call)
+            if oc.get("name"):
+                onward.append(oc)
+            if len(onward) >= 10:
+                break
+        if onward:
+            ev["onward_calls"] = onward
 
         # Delay
         if ev.get("scheduled_time") and ev.get("realtime_time"):

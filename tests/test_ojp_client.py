@@ -330,6 +330,111 @@ def test_build_trip_request_asks_for_intermediate_stops():
     assert "<IncludeIntermediateStops>true</IncludeIntermediateStops>" in xml
 
 
+# ---------------------------------------------------------------------------
+# StopEvent response parser — enrichment: occupancy, onward calls, access
+# ---------------------------------------------------------------------------
+
+
+def _stop_event_fixture() -> str:
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<OJP xmlns="{OJP}" xmlns:siri="{SIRI}" version="2.0">
+  <OJPResponse>
+    <siri:ServiceDelivery>
+      <OJPStopEventDelivery>
+        <StopEventResult>
+          <StopEvent>
+            <ThisCall>
+              <CallAtStop>
+                <siri:StopPointRef>ch:1:sloid:3000:500:32</siri:StopPointRef>
+                <StopPointName><Text>Zürich HB</Text></StopPointName>
+                <NameSuffix><Text>PLATFORM_NOT_WHEELCHAIR_ACCESSIBLE</Text></NameSuffix>
+                <PlannedQuay><Text>32</Text></PlannedQuay>
+                <ServiceDeparture>
+                  <TimetabledTime>2026-12-03T21:17:00Z</TimetabledTime>
+                  <EstimatedTime>2026-12-03T21:18:00Z</EstimatedTime>
+                </ServiceDeparture>
+                <siri:ExpectedDepartureOccupancy>
+                  <siri:FareClass>firstClass</siri:FareClass>
+                  <siri:OccupancyLevel>manySeatsAvailable</siri:OccupancyLevel>
+                </siri:ExpectedDepartureOccupancy>
+                <siri:ExpectedDepartureOccupancy>
+                  <siri:FareClass>secondClass</siri:FareClass>
+                  <siri:OccupancyLevel>fewSeatsAvailable</siri:OccupancyLevel>
+                </siri:ExpectedDepartureOccupancy>
+                <Attribute>
+                  <UserText><Text>Aussteigeseite: Links</Text></UserText>
+                  <Code>ojp91001DR_InfoCall715_108276_1</Code>
+                  <Importance>50</Importance>
+                </Attribute>
+              </CallAtStop>
+            </ThisCall>
+            <OnwardCall>
+              <CallAtStop>
+                <siri:StopPointRef>ch:1:sloid:3011:1:1</siri:StopPointRef>
+                <StopPointName><Text>Zürich Wiedikon</Text></StopPointName>
+                <ServiceArrival>
+                  <TimetabledTime>2026-12-03T21:19:00Z</TimetabledTime>
+                  <EstimatedTime>2026-12-03T21:20:18Z</EstimatedTime>
+                </ServiceArrival>
+              </CallAtStop>
+            </OnwardCall>
+            <Service>
+              <OperatingDayRef>2026-12-03</OperatingDayRef>
+              <JourneyRef>ch:1:sjyid:100001:738-001</JourneyRef>
+              <siri:LineRef>ojp:91001:D</siri:LineRef>
+              <OperatorRef>ch:1:sboid:100</OperatorRef>
+              <Mode><PtMode>rail</PtMode></Mode>
+              <ProductCategory><Name><Text>InterCity</Text></Name></ProductCategory>
+              <PublishedServiceName><Text>IC1</Text></PublishedServiceName>
+              <TrainNumber>738</TrainNumber>
+              <DestinationText><Text>Bern</Text></DestinationText>
+              <Attribute>
+                <UserText><Text>Gratis-Internet mit der App SBB FreeSurf</Text></UserText>
+                <Code>A__FS</Code>
+              </Attribute>
+            </Service>
+          </StopEvent>
+        </StopEventResult>
+      </OJPStopEventDelivery>
+    </siri:ServiceDelivery>
+  </OJPResponse>
+</OJP>"""
+
+
+def test_parse_stop_event_response_enrichment():
+    from swiss_transport_mcp.ojp_client import parse_stop_event_response
+
+    events = parse_stop_event_response(_stop_event_fixture())
+    assert len(events) == 1
+    ev = events[0]
+    assert ev["line"] == "IC1"
+    assert ev["train_number"] == "738"
+    assert ev["delay_minutes"] == 1
+    # live occupancy per fare class — previously dropped
+    assert ev["occupancy"] == {
+        "first_class": "manySeatsAvailable",
+        "second_class": "fewSeatsAvailable",
+    }
+    assert ev["accessibility"] == "platform not wheelchair accessible"
+    assert ev["stop_point_ref"] == "ch:1:sloid:3000:500:32"
+    assert ev["attributes"][0]["text"] == "Aussteigeseite: Links"
+    # service refs + onboard facilities
+    assert ev["journey_ref"] == "ch:1:sjyid:100001:738-001"
+    assert ev["line_ref"] == "ojp:91001:D"
+    assert ev["operator_ref"] == "ch:1:sboid:100"
+    assert ev["operating_day"] == "2026-12-03"
+    assert ev["product_category"] == "InterCity"
+    assert ev["amenities"][0]["code"] == "A__FS"
+    # onward calls (template now sends IncludeOnwardCalls=true)
+    assert ev["onward_calls"][0]["name"] == "Zürich Wiedikon"
+    assert ev["onward_calls"][0]["arrival_realtime"] == "2026-12-03T21:20:18Z"
+
+
+def test_build_stop_event_request_asks_for_onward_calls():
+    xml = build_stop_event_request("ch:1:sloid:3000", stop_name="Zürich HB", limit=5)
+    assert "<IncludeOnwardCalls>true</IncludeOnwardCalls>" in xml
+
+
 def test_public_parser_symbols_exist():
     # Guard against accidental API renames the rest of the server relies on.
     for name in (

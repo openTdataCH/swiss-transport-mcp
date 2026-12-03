@@ -670,7 +670,12 @@ async def transport_departures(params: DeparturesInput) -> DeparturesResult:
 
     Returns:
         Departures with line, destination, scheduled time, real-time time,
-        delay, and platform.
+        delay, and platform. Each departure additionally carries live
+        occupancy per fare class (first_class/second_class), quay
+        accessibility (NameSuffix code -> label), onboard amenities of the
+        service (A__* attribute codes), service refs (journey_ref, line_ref,
+        operator_ref, train_number, operating_day) and the next onward
+        stops of the journey (onward_calls, capped at 10).
     """
     try:
         logger.info("Fetching %ss for stop %s", params.event_type, params.stop_id)
