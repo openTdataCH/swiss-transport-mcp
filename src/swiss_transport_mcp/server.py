@@ -68,6 +68,7 @@ def _build_ext_client() -> TransportAPIClient:
     """
     return create_transport_client(
         siri_sx_key=os.environ.get("SIRI_SX_API_KEY"),
+        siri_sx_unplanned_key=os.environ.get("SIRI_SX_UNPLANNED_API_KEY"),
         occupancy_key=os.environ.get("OCCUPANCY_API_KEY"),
         formation_key=os.environ.get("FORMATION_API_KEY"),
         # OJP Fare is part of OJP 2.0 (/ojp20, root element version="2.0"):
@@ -962,6 +963,14 @@ async def get_transport_disruptions(
     Liefert Informationen zu Zugausfällen, Verspätungen, Gleisänderungen,
     Streckensperrungen und anderen Betriebsstörungen.
 
+    Fragt beide SIRI-SX Feeds ab, sobald konfiguriert: `/la/siri-sx`
+    (geplant: Baustellen, Events) und `/la/siri-sx-unplanned` (ungeplant:
+    Ausfälle, Verspätungen, Lift-/Rolltreppen-Störungen, fehlende
+    rollstuhlgängige WCs). Jede Meldung enthält Schweregrad, geplanten/
+    ungeplanten Status, Ursache (AlertCause), Auswirkung (Condition),
+    betroffene Linien/Haltestellen inkl. Namen, Gültigkeitszeitraum und
+    Info-Links.
+
     Args:
         filter_text: Suchbegriff zum Filtern (z.B. "Zürich", "S-Bahn", "IC 1",
                      "Bern-Thun"). Leer = alle Störungen.
@@ -975,9 +984,9 @@ async def get_transport_disruptions(
         - S-Bahn Störungen: get_transport_disruptions(filter_text="S-Bahn")
         - Strecke prüfen: get_transport_disruptions(filter_text="Bern")
     """
-    error = _check_api("SIRI-SX Störungsmeldungen", "SIRI_SX_API_KEY")
-    if error:
-        return error
+    # Geplant- und Ungeplant-Feed: einer der beiden Keys genügt.
+    if not (os.environ.get("SIRI_SX_API_KEY") or os.environ.get("SIRI_SX_UNPLANNED_API_KEY")):
+        return _check_api("SIRI-SX Störungsmeldungen", "SIRI_SX_API_KEY")
 
     client = _get_ext_client()
     return await get_disruptions(
@@ -1243,7 +1252,8 @@ async def check_transport_api_status() -> str:
 
     # Extension APIs
     ext_apis = [
-        ("SIRI-SX Störungsmeldungen", "SIRI_SX_API_KEY"),
+        ("SIRI-SX Störungsmeldungen (geplant)", "SIRI_SX_API_KEY"),
+        ("SIRI-SX Störungsmeldungen (ungeplant)", "SIRI_SX_UNPLANNED_API_KEY"),
         ("Belegungsprognose", "OCCUPANCY_API_KEY"),
         ("Train Formation Service", "FORMATION_API_KEY"),
         ("OJP Fare Preisauskunft", "OJP_FARE_API_KEY"),

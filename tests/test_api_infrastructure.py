@@ -111,6 +111,16 @@ def test_factory_registers_only_keyed_apis():
     # No key provided → API not registered (graceful, no crash).
     assert "occupancy" not in client._configs
     assert "ojp_fare" not in client._configs
+    assert "siri_sx_unplanned" not in client._configs
+
+
+def test_factory_registers_siri_sx_unplanned_feed():
+    client = create_transport_client(siri_sx_key="k1", siri_sx_unplanned_key="k2")
+    assert "siri_sx" in client._configs
+    assert "siri_sx_unplanned" in client._configs
+    cfg = client._configs["siri_sx_unplanned"]
+    assert cfg.base_url == "https://api.opentransportdata.swiss/la/siri-sx-unplanned"
+    assert cfg.api_key == "k2"
 
 
 def test_factory_uses_https_endpoints():
