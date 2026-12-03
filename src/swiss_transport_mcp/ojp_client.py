@@ -378,6 +378,104 @@ def parse_stop_event_response(xml_text: str) -> list[dict[str, Any]]:
     return events
 
 
+# Human-readable labels for the SIRI/OJP `NameSuffix` accessibility codes the
+# source puts on every call (LegBoard/LegAlight/LegIntermediate/CallAtStop).
+ACCESS_LABELS = {
+    "PLATFORM_ACCESS_WITHOUT_ASSISTANCE": "platform accessible without assistance",
+    "PLATFORM_ACCESS_WITH_ASSISTANCE_WHEN_NOTIFIED": "platform accessible with assistance when notified",
+    "PLATFORM_ACCESS_WITH_ASSISTANCE": "platform accessible with assistance",
+    "PLATFORM_NOT_WHEELCHAIR_ACCESSIBLE": "platform not wheelchair accessible",
+    "PLATFORM_ACCESS_NOT_POSSIBLE": "platform not accessible",
+}
+
+
+def _siri_findall(el: ET.Element, tag: str) -> list[ET.Element]:
+    """Find all elements with tag in the SIRI namespace via iter."""
+    return list(el.iter(f"{{{SIRI}}}{tag}"))
+
+
+def _parse_occupancy(call_el: ET.Element) -> dict[str, str] | None:
+    """Read `siri:ExpectedDepartureOccupancy` (live occupancy per fare class).
+
+    Present by default on every OJP 2.0 call (board/intermediate/alight and
+    StopEvent ThisCall/OnwardCall); levels: unknown, manySeatsAvailable,
+    fewSeatsAvailable, standingRoomOnly, full.
+    """
+    occ: dict[str, str] = {}
+    for eo in _siri_findall(call_el, "ExpectedDepartureOccupancy"):
+        fare_class = (eo.findtext(f"{{{SIRI}}}FareClass") or "").strip().lower()
+        level = eo.findtext(f"{{{SIRI}}}OccupancyLevel") or ""
+        if not level:
+            continue
+        if fare_class.startswith("first"):
+            occ["first_class"] = level
+        elif fare_class.startswith("second"):
+            occ["second_class"] = level
+        else:
+            occ[fare_class or "unknown"] = level
+    return occ or None
+
+
+def _parse_attributes(el: ET.Element) -> list[dict[str, Any]]:
+    """Read `Attribute` elements (onboard facilities A__*, call info texts)."""
+    out: list[dict[str, Any]] = []
+    for attr in _findall_iter(el, "Attribute"):
+        code = _text(attr, "Code")
+        text = _text(attr, ".//UserText/Text")
+        importance = _text(attr, "Importance")
+        entry: dict[str, Any] = {"code": code, "text": text}
+        if importance:
+            entry["importance"] = importance
+        if code or text:
+            out.append(entry)
+    return out
+
+
+def _parse_accessibility(call_el: ET.Element) -> str | None:
+    """Map the call's `NameSuffix` platform-access code to a readable label."""
+    suffix = _text(call_el, ".//NameSuffix/Text")
+    if not suffix:
+        return None
+    return ACCESS_LABELS.get(suffix, suffix)
+
+
+def _parse_call(call_el: ET.Element) -> dict[str, Any]:
+    """Shared extraction for LegBoard / LegAlight / LegIntermediate / CallAtStop."""
+    call: dict[str, Any] = {}
+    ref = _text(call_el, ".//siri:StopPointRef")
+    if ref:
+        call["stop_point_ref"] = ref
+    name = _text(call_el, ".//StopPointName/Text") or _text(call_el, ".//Name/Text")
+    if name:
+        call["name"] = name
+    suffix = _text(call_el, ".//NameSuffix/Text")
+    if suffix:
+        call["access_code"] = suffix
+        label = _parse_accessibility(call_el)
+        if label:
+            call["accessibility"] = label
+    plat = _text(call_el, ".//PlannedQuay/Text")
+    est_plat = _text(call_el, ".//EstimatedQuay/Text")
+    if plat:
+        call["planned_quay"] = plat
+    if est_plat:
+        call["estimated_quay"] = est_plat
+    for svc_type, prefix in (("ServiceDeparture", "departure"), ("ServiceArrival", "arrival")):
+        tt = _text(call_el, f".//{svc_type}/TimetabledTime")
+        if tt:
+            call[f"{prefix}_timetabled"] = tt
+        est = _text(call_el, f".//{svc_type}/EstimatedTime")
+        if est:
+            call[f"{prefix}_realtime"] = est
+    occ = _parse_occupancy(call_el)
+    if occ:
+        call["occupancy"] = occ
+    attrs = _parse_attributes(call_el)
+    if attrs:
+        call["attributes"] = attrs
+    return call
+
+
 def parse_trip_response(xml_text: str) -> list[dict[str, Any]]:
     root = ET.fromstring(xml_text)
     trips = []
@@ -412,6 +510,21 @@ def parse_trip_response(xml_text: str) -> list[dict[str, Any]]:
         if distance:
             trip["distance_meters"] = int(distance)
 
+        # SustainabilityGroup: EmissionCO2 (kg per person-km) — the OJP
+        # equivalent of the journey-service-mcp `co2` field.
+        cppk = _text(src, ".//EmissionCO2/KilogramPerPersonKm")
+        if cppk:
+            try:
+                cppk_val = float(cppk)
+                trip["co2_kg_per_person_km"] = cppk_val
+                if distance:
+                    trip["co2_kg_total"] = round(cppk_val * int(distance) / 1000, 3)
+            except ValueError:
+                pass
+        confidence = _text(src, ".//EmissionCO2/ConfidenceLevel")
+        if confidence:
+            trip["co2_confidence_percent"] = confidence
+
         for leg_el in _findall_iter(src, "Leg"):
             leg_data = _parse_leg(leg_el)
             if leg_data:
@@ -441,33 +554,55 @@ def _parse_leg(leg_el: ET.Element) -> dict[str, Any] | None:
 
         board = _find(timed, ".//LegBoard")
         if board is not None:
-            n = _text(board, ".//StopPointName/Text")
+            board_data = _parse_call(board)
+            n = board_data.pop("name", None)
             if n:
                 leg["from"] = n
-            dep = _text(board, ".//ServiceDeparture/TimetabledTime")
+            dep = board_data.pop("departure_timetabled", None)
             if dep:
                 leg["departure"] = dep
-            est_dep = _text(board, ".//ServiceDeparture/EstimatedTime")
+            est_dep = board_data.pop("departure_realtime", None)
             if est_dep:
                 leg["departure_realtime"] = est_dep
-            plat = _text(board, ".//PlannedQuay/Text")
+            plat = board_data.pop("planned_quay", None)
             if plat:
                 leg["platform_from"] = plat
+            est_plat = board_data.pop("estimated_quay", None)
+            if est_plat:
+                leg["platform_from_realtime"] = est_plat
+            if board_data:
+                leg["board"] = board_data
 
         alight = _find(timed, ".//LegAlight")
         if alight is not None:
-            n = _text(alight, ".//StopPointName/Text")
+            alight_data = _parse_call(alight)
+            n = alight_data.pop("name", None)
             if n:
                 leg["to"] = n
-            arr = _text(alight, ".//ServiceArrival/TimetabledTime")
+            arr = alight_data.pop("arrival_timetabled", None)
             if arr:
                 leg["arrival"] = arr
-            est_arr = _text(alight, ".//ServiceArrival/EstimatedTime")
+            est_arr = alight_data.pop("arrival_realtime", None)
             if est_arr:
                 leg["arrival_realtime"] = est_arr
-            plat = _text(alight, ".//PlannedQuay/Text")
+            plat = alight_data.pop("planned_quay", None)
             if plat:
                 leg["platform_to"] = plat
+            est_plat = alight_data.pop("estimated_quay", None)
+            if est_plat:
+                leg["platform_to_realtime"] = est_plat
+            if alight_data:
+                leg["alight"] = alight_data
+
+        # Intermediate stops (only present when the request sets
+        # IncludeIntermediateStops=true — the template now does).
+        intermediates = []
+        for inter in _findall_iter(timed, "LegIntermediate"):
+            inter_data = _parse_call(inter)
+            if inter_data.get("name"):
+                intermediates.append(inter_data)
+        if intermediates:
+            leg["intermediate_stops"] = intermediates
 
         service = _find(timed, ".//Service")
         if service is not None:
@@ -480,6 +615,35 @@ def _parse_leg(leg_el: ET.Element) -> dict[str, Any] | None:
             dest = _text(service, ".//DestinationText/Text")
             if dest:
                 leg["direction"] = dest
+            # Service references — needed to chain into formation/occupancy.
+            train_num = _text(service, ".//TrainNumber")
+            if train_num:
+                leg["train_number"] = train_num
+            operator = _text(service, ".//OperatorRef")
+            if operator:
+                leg["operator_ref"] = operator
+            line_ref = _text(service, ".//siri:LineRef") or _text(service, ".//LineRef")
+            if line_ref:
+                leg["line_ref"] = line_ref
+            journey_ref = _text(service, ".//JourneyRef")
+            if journey_ref:
+                leg["journey_ref"] = journey_ref
+            direction_ref = _text(service, ".//siri:DirectionRef") or _text(
+                service, ".//DirectionRef"
+            )
+            if direction_ref:
+                leg["direction_ref"] = direction_ref
+            op_day = _text(service, ".//OperatingDayRef")
+            if op_day:
+                leg["operating_day"] = op_day
+            cat = _text(service, ".//ProductCategory/Name/Text")
+            if cat:
+                leg["product_category"] = cat
+            # Onboard facilities: Service/Attribute with A__* codes
+            # (FreeSurf wifi, Businesszone, Familienwagen, Niederflur, ...).
+            amenities = _parse_attributes(service)
+            if amenities:
+                leg["amenities"] = amenities
 
         return leg
 

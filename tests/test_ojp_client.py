@@ -166,6 +166,170 @@ def test_parse_location_response_empty_on_no_results():
     assert parse_location_response(empty) == []
 
 
+# ---------------------------------------------------------------------------
+# Trip response parser — enrichment: occupancy, CO2, amenities, intermediates
+# ---------------------------------------------------------------------------
+
+
+def _trip_fixture() -> str:
+    """Shape follows the recorded OJP 2.0 contract (test_ojp_contract.py) and
+    a live capture of /ojp20 (IncludeIntermediateStops=true)."""
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<OJP xmlns="{OJP}" xmlns:siri="{SIRI}" version="2.0">
+  <OJPResponse>
+    <siri:ServiceDelivery>
+      <OJPTripDelivery>
+        <TripResult>
+          <Trip>
+            <Id>ID-1</Id>
+            <Duration>PT58M30S</Duration>
+            <StartTime>2026-12-03T21:32:30Z</StartTime>
+            <EndTime>2026-12-03T22:31:00Z</EndTime>
+            <Transfers>0</Transfers>
+            <Distance>118241</Distance>
+            <EmissionCO2>
+              <KilogramPerPersonKm>0.007</KilogramPerPersonKm>
+            </EmissionCO2>
+            <Leg>
+              <Id>1</Id>
+              <Duration>PT58M30S</Duration>
+              <TimedLeg>
+                <LegBoard>
+                  <siri:StopPointRef>ch:1:sloid:3000:500:32</siri:StopPointRef>
+                  <StopPointName><Text>Zürich HB</Text></StopPointName>
+                  <NameSuffix><Text>PLATFORM_ACCESS_WITHOUT_ASSISTANCE</Text></NameSuffix>
+                  <PlannedQuay><Text>32</Text></PlannedQuay>
+                  <EstimatedQuay><Text>32</Text></EstimatedQuay>
+                  <ServiceDeparture>
+                    <TimetabledTime>2026-12-03T21:32:00Z</TimetabledTime>
+                    <EstimatedTime>2026-12-03T21:32:30Z</EstimatedTime>
+                  </ServiceDeparture>
+                  <siri:ExpectedDepartureOccupancy>
+                    <siri:FareClass>firstClass</siri:FareClass>
+                    <siri:OccupancyLevel>manySeatsAvailable</siri:OccupancyLevel>
+                  </siri:ExpectedDepartureOccupancy>
+                  <siri:ExpectedDepartureOccupancy>
+                    <siri:FareClass>secondClass</siri:FareClass>
+                    <siri:OccupancyLevel>fewSeatsAvailable</siri:OccupancyLevel>
+                  </siri:ExpectedDepartureOccupancy>
+                  <Attribute>
+                    <UserText><Text>Aussteigeseite: Links</Text></UserText>
+                    <Code>ojp91001DR_InfoCall715_108276_1</Code>
+                    <Importance>50</Importance>
+                  </Attribute>
+                </LegBoard>
+                <LegIntermediate>
+                  <siri:StopPointRef>ch:1:sloid:218:5:8</siri:StopPointRef>
+                  <StopPointName><Text>Olten</Text></StopPointName>
+                  <ServiceArrival>
+                    <TimetabledTime>2026-12-03T22:02:00Z</TimetabledTime>
+                    <EstimatedTime>2026-12-03T22:00:48Z</EstimatedTime>
+                  </ServiceArrival>
+                  <ServiceDeparture>
+                    <TimetabledTime>2026-12-03T22:04:00Z</TimetabledTime>
+                    <EstimatedTime>2026-12-03T22:05:00Z</EstimatedTime>
+                  </ServiceDeparture>
+                  <siri:ExpectedDepartureOccupancy>
+                    <siri:FareClass>secondClass</siri:FareClass>
+                    <siri:OccupancyLevel>standingRoomOnly</siri:OccupancyLevel>
+                  </siri:ExpectedDepartureOccupancy>
+                </LegIntermediate>
+                <LegAlight>
+                  <siri:StopPointRef>ch:1:sloid:7000:4:8</siri:StopPointRef>
+                  <StopPointName><Text>Bern</Text></StopPointName>
+                  <ServiceArrival>
+                    <TimetabledTime>2026-12-03T22:31:00Z</TimetabledTime>
+                  </ServiceArrival>
+                </LegAlight>
+                <Service>
+                  <OperatingDayRef>2026-12-03</OperatingDayRef>
+                  <JourneyRef>ch:1:sjyid:100001:738-001</JourneyRef>
+                  <PublicCode>IC1</PublicCode>
+                  <siri:LineRef>ojp:91001:D</siri:LineRef>
+                  <siri:DirectionRef>R</siri:DirectionRef>
+                  <OperatorRef>ch:1:sboid:100</OperatorRef>
+                  <Mode><PtMode>rail</PtMode></Mode>
+                  <ProductCategory><Name><Text>InterCity</Text></Name></ProductCategory>
+                  <PublishedServiceName><Text>IC1</Text></PublishedServiceName>
+                  <TrainNumber>738</TrainNumber>
+                  <DestinationText><Text>Bern</Text></DestinationText>
+                  <Attribute>
+                    <UserText><Text>Gratis-Internet mit der App SBB FreeSurf</Text></UserText>
+                    <Code>A__FS</Code>
+                    <Importance>50</Importance>
+                  </Attribute>
+                  <Attribute>
+                    <UserText><Text>Businesszone in 1. Klasse</Text></UserText>
+                    <Code>A__BZ</Code>
+                    <Importance>50</Importance>
+                  </Attribute>
+                </Service>
+              </TimedLeg>
+            </Leg>
+          </Trip>
+        </TripResult>
+      </OJPTripDelivery>
+    </siri:ServiceDelivery>
+  </OJPResponse>
+</OJP>"""
+
+
+def test_parse_trip_response_enrichment():
+    from swiss_transport_mcp.ojp_client import parse_trip_response
+
+    trips = parse_trip_response(_trip_fixture())
+    assert len(trips) == 1
+    trip = trips[0]
+    assert trip["duration"] == "58min"
+    assert trip["distance_meters"] == 118241
+    # CO2 (SustainabilityGroup) — was previously dropped entirely.
+    assert trip["co2_kg_per_person_km"] == 0.007
+    assert trip["co2_kg_total"] == round(0.007 * 118241 / 1000, 3)
+
+    leg = trip["legs"][0]
+    assert leg["type"] == "timed"
+    assert leg["from"] == "Zürich HB"
+    assert leg["to"] == "Bern"
+    assert leg["line"] == "IC1"
+    assert leg["train_number"] == "738"
+    assert leg["journey_ref"] == "ch:1:sjyid:100001:738-001"
+    assert leg["line_ref"] == "ojp:91001:D"
+    assert leg["operator_ref"] == "ch:1:sboid:100"
+    assert leg["operating_day"] == "2026-12-03"
+    assert leg["product_category"] == "InterCity"
+    assert leg["platform_from"] == "32"
+    assert leg["platform_from_realtime"] == "32"
+
+    # Onboard facilities from Service/Attribute.
+    codes = {a["code"] for a in leg["amenities"]}
+    assert codes == {"A__FS", "A__BZ"}
+
+    # Board call: occupancy per class, accessibility, attributes, stop ref.
+    board = leg["board"]
+    assert board["stop_point_ref"] == "ch:1:sloid:3000:500:32"
+    assert board["occupancy"] == {
+        "first_class": "manySeatsAvailable",
+        "second_class": "fewSeatsAvailable",
+    }
+    assert board["accessibility"] == "platform accessible without assistance"
+    assert board["attributes"][0]["text"] == "Aussteigeseite: Links"
+
+    # Intermediate stops (IncludeIntermediateStops=true in the template).
+    assert len(leg["intermediate_stops"]) == 1
+    inter = leg["intermediate_stops"][0]
+    assert inter["name"] == "Olten"
+    assert inter["arrival_realtime"] == "2026-12-03T22:00:48Z"
+    assert inter["occupancy"] == {"second_class": "standingRoomOnly"}
+
+    alight = leg["alight"]
+    assert alight["stop_point_ref"] == "ch:1:sloid:7000:4:8"
+
+
+def test_build_trip_request_asks_for_intermediate_stops():
+    xml = build_trip_request("ch:1:sloid:3000", "ch:1:sloid:7000", limit=2)
+    assert "<IncludeIntermediateStops>true</IncludeIntermediateStops>" in xml
+
+
 def test_public_parser_symbols_exist():
     # Guard against accidental API renames the rest of the server relies on.
     for name in (

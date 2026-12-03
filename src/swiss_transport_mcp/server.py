@@ -748,6 +748,14 @@ async def transport_trip_plan(params: TripPlanInput) -> TripPlanResult:
     Returns:
         Trip options, each with legs (individual journey segments),
         total duration, number of transfers, and transport modes used.
+        Each timed leg additionally carries: train_number / line_ref /
+        journey_ref / operator_ref / operating_day (to chain into
+        get_train_composition / get_train_occupancy), onboard amenities
+        (Service/Attribute A__* codes: wifi, business zone, family coach,
+        low-floor, ...), per-call live occupancy (first/second class),
+        quay accessibility (NameSuffix), realtime quays, and the
+        intermediate stops. Each trip carries co2_kg_per_person_km /
+        co2_kg_total (EmissionCO2) when the source provides them.
     """
     try:
         logger.info("Planning trip %s -> %s", params.origin, params.destination)
@@ -1094,7 +1102,11 @@ async def get_ticket_price(
     Hinweis: Für verbindliche Preise immer sbb.ch oder den Schalter konsultieren.
     """
     # OJP Fare is part of OJP 2.0: any OJP key may serve it (see _build_ext_client)
-    if not (os.environ.get("OJP_FARE_API_KEY") or os.environ.get("TRANSPORT_OJP_API_KEY") or os.environ.get("TRANSPORT_API_KEY")):
+    if not (
+        os.environ.get("OJP_FARE_API_KEY")
+        or os.environ.get("TRANSPORT_OJP_API_KEY")
+        or os.environ.get("TRANSPORT_API_KEY")
+    ):
         return _check_api("OJP Fare Preisauskunft", "OJP_FARE_API_KEY") or "not configured"
 
     client = _get_ext_client()
