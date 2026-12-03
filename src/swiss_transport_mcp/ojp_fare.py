@@ -213,10 +213,10 @@ def _build_fare_request(trip_data: dict, requestor_ref: str, traveller_class: st
             legs_xml += f"""
                 <TripLeg>
                     <LegStart>
-                        <StopPointRef>{origin_ref}</StopPointRef>
+                        <siri:StopPointRef>{origin_ref}</siri:StopPointRef>
                     </LegStart>
                     <LegEnd>
-                        <StopPointRef>{dest_ref}</StopPointRef>
+                        <siri:StopPointRef>{dest_ref}</siri:StopPointRef>
                     </LegEnd>
                     <ServiceDeparture>
                         <TimetabledTime>{dep_time}</TimetabledTime>
@@ -263,10 +263,10 @@ def _build_direct_fare_request(origin_ref: str, destination_ref: str, requestor_
                 <siri:RequestTimestamp>{datetime.now().isoformat()}</siri:RequestTimestamp>
                 <StaticFareRequest>
                     <Origin>
-                        <StopPointRef>{origin_ref}</StopPointRef>
+                        <siri:StopPointRef>{origin_ref}</siri:StopPointRef>
                     </Origin>
                     <Destination>
-                        <StopPointRef>{destination_ref}</StopPointRef>
+                        <siri:StopPointRef>{destination_ref}</siri:StopPointRef>
                     </Destination>
                     <DepartureTime>{dep_time}</DepartureTime>
                 </StaticFareRequest>
@@ -294,9 +294,11 @@ def _parse_trip_response(xml_text: str) -> list[dict]:
     for trip_result in _find_all_elements(root, "TripResult"):
         trip = {"legs": [], "summary": ""}
 
-        for leg in _find_all_elements(trip_result, "TripLeg"):
+        # OJP 2.0 responses use <Leg> inside <Trip>; older profiles use <TripLeg>
+        legs_found = _find_all_elements(trip_result, "TripLeg") + _find_all_elements(trip_result, "Leg")
+        for leg in legs_found:
             leg_data = _extract_leg(leg)
-            if leg_data:
+            if leg_data and (leg_data["origin_ref"] or leg_data["dest_ref"]):
                 trip["legs"].append(leg_data)
 
         # Zusammenfassung
@@ -317,8 +319,16 @@ def _extract_leg(leg_element: ET.Element) -> dict | None:
         leg_element, "LegStart", "Name"
     )
     dest_name = _find_text(leg_element, "LegEnd") or _find_deep_text(leg_element, "LegEnd", "Name")
-    origin_ref = _find_deep_text(leg_element, "LegStart", "StopPointRef") or ""
-    dest_ref = _find_deep_text(leg_element, "LegEnd", "StopPointRef") or ""
+    origin_ref = (
+        _find_deep_text(leg_element, "LegStart", "StopPointRef")
+        or _find_deep_text(leg_element, "LegBoard", "StopPointRef")
+        or ""
+    )
+    dest_ref = (
+        _find_deep_text(leg_element, "LegEnd", "StopPointRef")
+        or _find_deep_text(leg_element, "LegAlight", "StopPointRef")
+        or ""
+    )
     departure = _find_deep_text(leg_element, "ServiceDeparture", "TimetabledTime") or ""
     arrival = _find_deep_text(leg_element, "ServiceArrival", "TimetabledTime") or ""
     line = _find_text(leg_element, "PublishedLineName") or _find_text(leg_element, "Name") or ""
