@@ -19,6 +19,7 @@ ACHTUNG: Das Preissystem ist komplex (Halbtax, GA, Zonen, Verbünde).
 Die API liefert den regulären Preis. Rabatte sind nicht immer abgebildet.
 """
 
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime
 
@@ -159,9 +160,27 @@ async def get_simple_fare(
 # =============================================================================
 
 
+def _place_ref_xml(ref: str) -> str:
+    """OJP 2.0 PlaceRef content: sloids/DIDOK -> StopPlaceRef, quay refs -> siri:StopPointRef.
+
+    A free-text name is NOT valid inside a PlaceRef in OJP 2.0 (the old 1.0
+    <Name><Text> form makes the gateway answer 400). Resolve names to stop ids
+    with transport_search_stop first.
+    """
+    ref = ref.strip()
+    if re.fullmatch(r"\d+", ref) or ref.lower().startswith("ch:1:sloid:"):
+        return f"<StopPlaceRef>{ref}</StopPlaceRef>"
+    if ":" in ref:
+        return f"<siri:StopPointRef>{ref}</siri:StopPointRef>"
+    raise ValueError(
+        f"'{ref}' is not a stop id. Resolve the name with transport_search_stop "
+        "first and pass the returned id (e.g. ch:1:sloid:3000)."
+    )
+
+
 def _build_trip_request(origin: str, destination: str, dep_time: str, requestor_ref: str) -> str:
     """
-    Baut einen OJP 2.0 TripRequest als XML.
+    Baut einen OJP 2.0 TripRequest als XML (root element version="2.0").
 
     Wichtig: UseRealtime = false, weil Preise nicht auf Basis
     von Echtzeitdaten berechnet werden (laut API-Doku).
@@ -176,13 +195,13 @@ def _build_trip_request(origin: str, destination: str, dep_time: str, requestor_
                 <siri:RequestTimestamp>{datetime.now().isoformat()}</siri:RequestTimestamp>
                 <Origin>
                     <PlaceRef>
-                        <Name><Text>{origin}</Text></Name>
+                        {_place_ref_xml(origin)}
                     </PlaceRef>
                     <DepArrTime>{dep_time}</DepArrTime>
                 </Origin>
                 <Destination>
                     <PlaceRef>
-                        <Name><Text>{destination}</Text></Name>
+                        {_place_ref_xml(destination)}
                     </PlaceRef>
                 </Destination>
                 <Params>

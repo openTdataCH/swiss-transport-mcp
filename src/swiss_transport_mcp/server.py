@@ -1093,10 +1093,27 @@ async def get_ticket_price(
     client = _get_ext_client()
     dep_time = departure_time if departure_time else None
 
+    async def _resolve(ref: str) -> str:
+        """Names -> stop id via OJP LocationInformation (PlaceRef needs an id in OJP 2.0)."""
+        if ojp_client.is_stop_ref(ref):
+            return ref
+        xml = ojp_client.build_location_request(query=ref, limit=1)
+        resp = await api_client.ojp_request(xml)
+        locations = ojp_client.parse_location_response(resp)
+        if not locations:
+            raise ValueError(f"No stop found for '{ref}'.")
+        return str(locations[0].get("id") or locations[0].get("stop_id") or "")
+
+    try:
+        origin_ref = await _resolve(origin)
+        dest_ref = await _resolve(destination)
+    except ValueError as e:
+        return f"⚠️ {e}"
+
     return await get_fare_info(
         client,
-        origin=origin,
-        destination=destination,
+        origin=origin_ref,
+        destination=dest_ref,
         departure_time=dep_time,
         traveller_class=travel_class,
     )
