@@ -1116,7 +1116,11 @@ async def get_ticket_price(
     Hinweis: Für verbindliche Preise immer sbb.ch oder den Schalter konsultieren.
     """
     # OJP Fare is part of OJP 2.0: any OJP key may serve it (see _build_ext_client)
-    if not (os.environ.get("OJP_FARE_API_KEY") or os.environ.get("TRANSPORT_OJP_API_KEY") or os.environ.get("TRANSPORT_API_KEY")):
+    if not (
+        os.environ.get("OJP_FARE_API_KEY")
+        or os.environ.get("TRANSPORT_OJP_API_KEY")
+        or os.environ.get("TRANSPORT_API_KEY")
+    ):
         return _check_api("OJP Fare Preisauskunft", "OJP_FARE_API_KEY") or "not configured"
 
     client = _get_ext_client()

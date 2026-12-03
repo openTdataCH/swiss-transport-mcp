@@ -15,7 +15,7 @@ def _feed(situations: str) -> str:
     )
 
 
-PLANNED_SIT = f"""
+PLANNED_SIT = """
 <PtSituationElement>
   <SituationNumber>ch:1:sstid:1:planned-1</SituationNumber>
   <Planned>true</Planned>
@@ -33,7 +33,7 @@ PLANNED_SIT = f"""
   <InfoLink><Uri>https://example.ch/sx/planned-1</Uri></InfoLink>
 </PtSituationElement>"""
 
-UNPLANNED_SIT = f"""
+UNPLANNED_SIT = """
 <PtSituationElement>
   <SituationNumber>ch:1:sstid:1:unplanned-1</SituationNumber>
   <Planned>false</Planned>
