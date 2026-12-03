@@ -433,6 +433,7 @@ class NotFoundError(APIError):
 
 def create_transport_client(
     siri_sx_key: str | None = None,
+    siri_sx_unplanned_key: str | None = None,
     occupancy_key: str | None = None,
     formation_key: str | None = None,
     ojp_fare_key: str | None = None,
@@ -457,6 +458,21 @@ def create_transport_client(
                 name="siri_sx",
                 base_url="https://api.opentransportdata.swiss/la/siri-sx",
                 api_key=siri_sx_key,
+                rate_limit=RateLimiter(max_requests=2, window_seconds=60),
+                cache_ttl=120,
+                content_type="application/xml",
+            )
+        )
+
+    if siri_sx_unplanned_key:
+        # Unplanned disruptions (VDV 736 "ungeplant"): delays, cancellations,
+        # lift/escalator failures (AlertCause=liftFailure), missing
+        # wheelchair toilets, ... — a separate API product with its own key.
+        client.register_api(
+            APIConfig(
+                name="siri_sx_unplanned",
+                base_url="https://api.opentransportdata.swiss/la/siri-sx-unplanned",
+                api_key=siri_sx_unplanned_key,
                 rate_limit=RateLimiter(max_requests=2, window_seconds=60),
                 cache_ttl=120,
                 content_type="application/xml",

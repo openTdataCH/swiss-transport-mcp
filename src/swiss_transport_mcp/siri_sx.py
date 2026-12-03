@@ -37,6 +37,12 @@ async def get_disruptions(
     """
     Holt aktuelle Störungsmeldungen aus SIRI-SX.
 
+    Fragt beide Feeds ab, sobald die Keys konfiguriert sind:
+    - `/la/siri-sx` (SIRI_SX_API_KEY): geplante Störungen (Baustellen, Events)
+    - `/la/siri-sx-unplanned` (SIRI_SX_UNPLANNED_API_KEY): ungeplante
+      Störungen (Verspätungen, Ausfälle, Lift-/Rolltreppen-Störungen,
+      fehlende rollstuhlgängige WCs — AlertCause z.B. `liftFailure`)
+
     Args:
         client: Der konfigurierte API-Client
         filter_text: Optionaler Suchbegriff (z.B. "Zürich", "S-Bahn", "IC 1")
@@ -50,77 +56,88 @@ async def get_disruptions(
     als verschachtelte JSON-Strukturen. Das ist der Trick:
     Wir wandeln maschinenlesbare Daten in menschenlesbaren Kontext um.
     """
-    try:
-        xml_text = await client.get("siri_sx")
-    except APIError as e:
-        return f"⚠️ Störungsmeldungen konnten nicht abgerufen werden: {e}"
+    # Beide Feeds einsammeln (geplant + ungeplant), falls konfiguriert.
+    xml_texts: list[tuple[str, str]] = []  # (api_name, xml)
+    errors: list[str] = []
+    for api_name in ("siri_sx", "siri_sx_unplanned"):
+        try:
+            xml_texts.append((api_name, await client.get(api_name)))
+        except (APIError, ValueError) as e:
+            errors.append(f"{api_name}: {e}")
 
-    return _parse_siri_sx(xml_text, filter_text, language, max_results)
+    if not xml_texts:
+        return f"⚠️ Störungsmeldungen konnten nicht abgerufen werden: {'; '.join(errors)}"
+
+    return _parse_siri_sx_multi(xml_texts, filter_text, language, max_results)
 
 
-def _parse_siri_sx(
-    xml_text: str,
+def _parse_siri_sx_multi(
+    xml_texts: list[tuple[str, str]],
     filter_text: str | None,
     language: str,
     max_results: int,
 ) -> str:
-    """
-    Parst die SIRI-SX XML-Antwort und extrahiert strukturierte Störungsmeldungen.
+    """Parst mehrere SIRI-SX Feeds (geplant + ungeplant) gemeinsam.
 
     Die XML-Struktur ist:
     Siri > ServiceDelivery > SituationExchangeDelivery > Situations
     > PtSituationElement (eine pro Störung)
-
-    Jedes PtSituationElement enthält:
-    - CreationTime: Wann wurde die Störung erstellt?
-    - ValidityPeriod: Von wann bis wann gilt sie?
-    - Severity: Wie schwerwiegend? (slight, normal, severe, noImpact)
-    - Summary: Kurztitel (mehrsprachig)
-    - Description: Detailtext (mehrsprachig)
-    - PublishingActions: Anzeigeaktionen mit passengerInformation
     """
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
-        return "⚠️ SIRI-SX Antwort konnte nicht geparst werden (ungültiges XML)."
-
-    # Situationen finden – mit und ohne Namespace
-    situations = root.findall(".//siri:PtSituationElement", NS)
-    if not situations:
-        # Fallback ohne Namespace (manche Endpoints liefern ohne Prefix)
-        situations = root.findall(".//{http://www.siri.org.uk/siri}PtSituationElement")
-    if not situations:
-        # Noch ein Fallback: direkt suchen
-        situations = root.findall(".//PtSituationElement")
-
-    if not situations:
-        return "✅ Aktuell keine Störungsmeldungen im Schweizer ÖV."
-
     disruptions = []
+    parse_failed = False
     lang_tag = language.lower()  # "de", "fr", "it", "en"
 
-    for sit in situations:
-        disruption = _extract_disruption(sit, lang_tag)
-        if disruption is None:
+    for api_name, xml_text in xml_texts:
+        planned = api_name != "siri_sx_unplanned"
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError:
+            parse_failed = True
             continue
 
-        # Textfilter anwenden
-        if filter_text:
-            search = filter_text.lower()
-            searchable = f"{disruption['title']} {disruption['description']} {disruption['affected']}".lower()
-            if search not in searchable:
-                continue
+        # Situationen finden – mit und ohne Namespace
+        situations = root.findall(".//siri:PtSituationElement", NS)
+        if not situations:
+            situations = root.findall(".//{http://www.siri.org.uk/siri}PtSituationElement")
+        if not situations:
+            situations = root.findall(".//PtSituationElement")
 
-        disruptions.append(disruption)
+        for sit in situations:
+            disruption = _extract_disruption(sit, lang_tag)
+            if disruption is None:
+                continue
+            # Feed-Kennzeichen aus dem Element selbst (zuverlässiger als der
+            # API-Name): ungeplante Störungen haben <Planned>false</Planned>.
+            planned_el = sit.find("{http://www.siri.org.uk/siri}Planned")
+            if planned_el is not None and planned_el.text:
+                disruption["planned"] = planned_el.text.strip().lower() == "true"
+            else:
+                disruption["planned"] = planned
+
+            # Textfilter anwenden
+            if filter_text:
+                search = filter_text.lower()
+                searchable = (
+                    f"{disruption['title']} {disruption['description']} "
+                    f"{disruption['affected']} {disruption.get('places', '')} "
+                    f"{disruption.get('cause', '')} {disruption.get('conditions', '')}"
+                ).lower()
+                if search not in searchable:
+                    continue
+
+            disruptions.append(disruption)
+
+    if parse_failed and not disruptions:
+        return "⚠️ SIRI-SX Antwort konnte nicht geparst werden (ungültiges XML)."
 
     if not disruptions:
         if filter_text:
             return f"✅ Keine Störungen gefunden, die '{filter_text}' betreffen."
         return "✅ Aktuell keine Störungsmeldungen im Schweizer ÖV."
 
-    # Nach Schweregrad sortieren: severe > normal > slight
+    # Ungeplant zuerst, dann nach Schweregrad: severe > normal > slight
     severity_order = {"severe": 0, "normal": 1, "slight": 2, "noImpact": 3, "unknown": 4}
-    disruptions.sort(key=lambda d: severity_order.get(d["severity"], 4))
+    disruptions.sort(key=lambda d: (d.get("planned", True), severity_order.get(d["severity"], 4)))
 
     # Auf max_results begrenzen
     disruptions = disruptions[:max_results]
@@ -132,7 +149,10 @@ def _parse_siri_sx(
             d["severity"], "⚪"
         )
         lines.append(f"--- Störung {i} ---")
-        lines.append(f"{severity_icon} Schweregrad: {d['severity']}")
+        kind = "geplant" if d.get("planned", True) else "ungeplant"
+        lines.append(f"{severity_icon} Schweregrad: {d['severity']} ({kind})")
+        if d.get("cause"):
+            lines.append(f"🏷️ Ursache: {d['cause']}")
         lines.append(f"📋 {d['title']}")
         if d["description"]:
             # Beschreibung kürzen, wenn zu lang (LLM-Kontext schonen)
@@ -140,14 +160,30 @@ def _parse_siri_sx(
             if len(d["description"]) > 500:
                 desc += "... (gekürzt)"
             lines.append(f"📝 {desc}")
+        if d.get("conditions"):
+            lines.append(f"⚙️ Auswirkung: {d['conditions']}")
         if d["affected"]:
             lines.append(f"🚆 Betrifft: {d['affected']}")
+        if d.get("places"):
+            lines.append(f"📍 Orte: {d['places']}")
         if d["valid_from"] or d["valid_to"]:
             period = f"⏰ Gültig: {d['valid_from'] or '?'} bis {d['valid_to'] or 'unbekannt'}"
             lines.append(period)
+        if d.get("info_links"):
+            lines.append(f"🔗 Info: {', '.join(d['info_links'][:3])}")
         lines.append("")
 
     return "\n".join(lines)
+
+
+def _parse_siri_sx(
+    xml_text: str,
+    filter_text: str | None,
+    language: str,
+    max_results: int,
+) -> str:
+    """Parst einen einzelnen SIRI-SX Feed (Backwards-compatible Wrapper)."""
+    return _parse_siri_sx_multi([("siri_sx", xml_text)], filter_text, language, max_results)
 
 
 def _extract_disruption(element: ET.Element, lang: str) -> dict | None:
@@ -187,10 +223,43 @@ def _extract_disruption(element: ET.Element, lang: str) -> dict | None:
     title = find_multilang(element, "Summary") or find_text(element, "Summary")
     description = find_multilang(element, "Description") or find_text(element, "Description")
     severity = find_text(element, "Severity") or "unknown"
+    cause = find_text(element, "AlertCause")
+    scope = find_text(element, "ScopeType")
 
-    # Zeitraum
-    valid_from = find_text(element, "StartTime")
-    valid_to = find_text(element, "EndTime")
+    # Zeitraum: alle ValidityPeriod-Einträge (ein Element kann mehrere haben)
+    periods = []
+    for vp in element.iter():
+        if vp.tag.split("}")[-1] == "ValidityPeriod":
+            s = find_text(vp, "StartTime")
+            e = find_text(vp, "EndTime")
+            if s or e:
+                periods.append((s, e))
+    valid_from = periods[0][0] if periods else find_text(element, "StartTime")
+    valid_to = periods[0][1] if periods else find_text(element, "EndTime")
+
+    # Auswirkung (Consequences > Consequence > Condition, z.B. cancelled/delayed/diverted)
+    conditions = []
+    for cons in element.iter():
+        if cons.tag.split("}")[-1] == "Consequence":
+            cond = find_text(cons, "Condition")
+            if cond and cond not in ("unknown", "none") and cond not in conditions:
+                conditions.append(cond)
+
+    # Info-Links (InfoLink > Uri) — Verweis auf Detailseiten
+    info_links = []
+    for il in element.iter():
+        if il.tag.split("}")[-1] == "InfoLink":
+            uri = find_text(il, "Uri")
+            if uri and uri not in info_links:
+                info_links.append(uri)
+
+    # Haltestellen-Namen aus Affects > StopPlaces (PlaceName, menschenlesbar)
+    places = []
+    for el in element.iter():
+        if el.tag.split("}")[-1] == "PlaceName" and el.text and el.text.strip():
+            name = el.text.strip()
+            if name not in places:
+                places.append(name)
 
     # Betroffene Linien/Strecken aus PublishingActions extrahieren
     affected_parts = []
@@ -215,7 +284,7 @@ def _extract_disruption(element: ET.Element, lang: str) -> dict | None:
     if not title and not description:
         return None
 
-    return {
+    result = {
         "title": title,
         "description": description,
         "severity": severity.lower(),
@@ -223,6 +292,21 @@ def _extract_disruption(element: ET.Element, lang: str) -> dict | None:
         "valid_to": _format_datetime(valid_to),
         "affected": ", ".join(set(affected_parts)) if affected_parts else "",
     }
+    if cause:
+        result["cause"] = cause
+    if scope:
+        result["scope"] = scope
+    if len(periods) > 1:
+        result["validity_periods"] = [
+            f"{_format_datetime(s) or '?'} – {_format_datetime(e) or 'unbekannt'}" for s, e in periods
+        ]
+    if conditions:
+        result["conditions"] = ", ".join(conditions)
+    if places:
+        result["places"] = ", ".join(places[:10])
+    if info_links:
+        result["info_links"] = info_links
+    return result
 
 
 def _format_datetime(dt_str: str) -> str:
