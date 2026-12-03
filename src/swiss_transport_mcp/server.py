@@ -70,7 +70,14 @@ def _build_ext_client() -> TransportAPIClient:
         siri_sx_key=os.environ.get("SIRI_SX_API_KEY"),
         occupancy_key=os.environ.get("OCCUPANCY_API_KEY"),
         formation_key=os.environ.get("FORMATION_API_KEY"),
-        ojp_fare_key=os.environ.get("OJP_FARE_API_KEY"),
+        # OJP Fare is part of OJP 2.0 (/ojp20, root element version="2.0"):
+        # fall back to the OJP keys like the core client does (api_client.py),
+        # because a dedicated OJP_FARE_API_KEY is often not subscribed to /ojp20.
+        ojp_fare_key=(
+            os.environ.get("TRANSPORT_OJP_API_KEY")
+            or os.environ.get("TRANSPORT_API_KEY")
+            or os.environ.get("OJP_FARE_API_KEY")
+        ),
     )
 
 
@@ -1086,17 +1093,34 @@ async def get_ticket_price(
 
     Hinweis: Für verbindliche Preise immer sbb.ch oder den Schalter konsultieren.
     """
-    error = _check_api("OJP Fare Preisauskunft", "OJP_FARE_API_KEY")
-    if error:
-        return error
+    # OJP Fare is part of OJP 2.0: any OJP key may serve it (see _build_ext_client)
+    if not (os.environ.get("OJP_FARE_API_KEY") or os.environ.get("TRANSPORT_OJP_API_KEY") or os.environ.get("TRANSPORT_API_KEY")):
+        return _check_api("OJP Fare Preisauskunft", "OJP_FARE_API_KEY") or "not configured"
 
     client = _get_ext_client()
     dep_time = departure_time if departure_time else None
 
+    async def _resolve(ref: str) -> str:
+        """Names -> stop id via OJP LocationInformation (PlaceRef needs an id in OJP 2.0)."""
+        if ojp_client.is_stop_ref(ref):
+            return ref
+        xml = ojp_client.build_location_request(query=ref, limit=1)
+        resp = await api_client.ojp_request(xml)
+        locations = ojp_client.parse_location_response(resp)
+        if not locations:
+            raise ValueError(f"No stop found for '{ref}'.")
+        return str(locations[0].get("id") or locations[0].get("stop_id") or "")
+
+    try:
+        origin_ref = await _resolve(origin)
+        dest_ref = await _resolve(destination)
+    except ValueError as e:
+        return f"⚠️ {e}"
+
     return await get_fare_info(
         client,
-        origin=origin,
-        destination=destination,
+        origin=origin_ref,
+        destination=dest_ref,
         departure_time=dep_time,
         traveller_class=travel_class,
     )
