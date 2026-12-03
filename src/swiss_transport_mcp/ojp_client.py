@@ -674,7 +674,9 @@ def _parse_leg(leg_el: ET.Element) -> dict[str, Any] | None:
             journey_ref = _text(service, ".//JourneyRef")
             if journey_ref:
                 leg["journey_ref"] = journey_ref
-            direction_ref = _text(service, ".//siri:DirectionRef") or _text(service, ".//DirectionRef")
+            direction_ref = _text(service, ".//siri:DirectionRef") or _text(
+                service, ".//DirectionRef"
+            )
             if direction_ref:
                 leg["direction_ref"] = direction_ref
             op_day = _text(service, ".//OperatingDayRef")

@@ -320,7 +320,9 @@ def _parse_trip_response(xml_text: str) -> list[dict]:
         trip = {"legs": [], "summary": ""}
 
         # OJP 2.0 responses use <Leg> inside <Trip>; older profiles use <TripLeg>
-        legs_found = _find_all_elements(trip_result, "TripLeg") + _find_all_elements(trip_result, "Leg")
+        legs_found = _find_all_elements(trip_result, "TripLeg") + _find_all_elements(
+            trip_result, "Leg"
+        )
         for leg in legs_found:
             leg_data = _extract_leg(leg)
             if leg_data and (leg_data["origin_ref"] or leg_data["dest_ref"]):
