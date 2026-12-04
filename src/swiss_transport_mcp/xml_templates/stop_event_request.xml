@@ -17,7 +17,7 @@
           <NumberOfResults>{limit}</NumberOfResults>
           <StopEventType>{event_type}</StopEventType>
           <IncludePreviousCalls>false</IncludePreviousCalls>
-          <IncludeOnwardCalls>false</IncludeOnwardCalls>
+          <IncludeOnwardCalls>true</IncludeOnwardCalls>
           <UseRealtimeData>full</UseRealtimeData>
         </Params>
       </OJPStopEventRequest>
