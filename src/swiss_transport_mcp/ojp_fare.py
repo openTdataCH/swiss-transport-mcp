@@ -19,6 +19,7 @@ ACHTUNG: Das Preissystem ist komplex (Halbtax, GA, Zonen, Verbünde).
 Die API liefert den regulären Preis. Rabatte sind nicht immer abgebildet.
 """
 
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime
 
@@ -61,9 +62,15 @@ async def get_fare_info(
     """
     if departure_time is None:
         departure_time = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    else:
+        # OJP 2.0 wants full ISO seconds; the tool doc allows YYYY-MM-DDTHH:MM
+        departure_time = re.sub(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})$", r"\1:00", departure_time)
 
     # Schritt 1: Trip anfragen (Routenberechnung)
-    trip_xml = _build_trip_request(origin, destination, departure_time, requestor_ref)
+    try:
+        trip_xml = _build_trip_request(origin, destination, departure_time, requestor_ref)
+    except ValueError as e:
+        return f"⚠️ {e}"
 
     try:
         trip_response = await client.post_xml(
@@ -159,9 +166,27 @@ async def get_simple_fare(
 # =============================================================================
 
 
+def _place_ref_xml(ref: str) -> str:
+    """OJP 2.0 PlaceRef content: sloids/DIDOK -> StopPlaceRef, quay refs -> siri:StopPointRef.
+
+    A free-text name is NOT valid inside a PlaceRef in OJP 2.0 (the old 1.0
+    <Name><Text> form makes the gateway answer 400). Resolve names to stop ids
+    with transport_search_stop first.
+    """
+    ref = ref.strip()
+    if re.fullmatch(r"\d+", ref) or ref.lower().startswith("ch:1:sloid:"):
+        return f"<StopPlaceRef>{ref}</StopPlaceRef>"
+    if ":" in ref:
+        return f"<siri:StopPointRef>{ref}</siri:StopPointRef>"
+    raise ValueError(
+        f"'{ref}' is not a stop id. Resolve the name with transport_search_stop "
+        "first and pass the returned id (e.g. ch:1:sloid:3000)."
+    )
+
+
 def _build_trip_request(origin: str, destination: str, dep_time: str, requestor_ref: str) -> str:
     """
-    Baut einen OJP 2.0 TripRequest als XML.
+    Baut einen OJP 2.0 TripRequest als XML (root element version="2.0").
 
     Wichtig: UseRealtime = false, weil Preise nicht auf Basis
     von Echtzeitdaten berechnet werden (laut API-Doku).
@@ -176,18 +201,18 @@ def _build_trip_request(origin: str, destination: str, dep_time: str, requestor_
                 <siri:RequestTimestamp>{datetime.now().isoformat()}</siri:RequestTimestamp>
                 <Origin>
                     <PlaceRef>
-                        <Name><Text>{origin}</Text></Name>
+                        {_place_ref_xml(origin)}
                     </PlaceRef>
                     <DepArrTime>{dep_time}</DepArrTime>
                 </Origin>
                 <Destination>
                     <PlaceRef>
-                        <Name><Text>{destination}</Text></Name>
+                        {_place_ref_xml(destination)}
                     </PlaceRef>
                 </Destination>
                 <Params>
                     <NumberOfResults>1</NumberOfResults>
-                    <UseRealtimeData>false</UseRealtimeData>
+                    <UseRealtimeData>none</UseRealtimeData>  <!-- OJP 2.0 enum (full|minimal|none); boolean false is 1.0-only and fails deserialization -->
                 </Params>
             </OJPTripRequest>
         </siri:ServiceRequest>
@@ -213,10 +238,10 @@ def _build_fare_request(trip_data: dict, requestor_ref: str, traveller_class: st
             legs_xml += f"""
                 <TripLeg>
                     <LegStart>
-                        <StopPointRef>{origin_ref}</StopPointRef>
+                        <siri:StopPointRef>{origin_ref}</siri:StopPointRef>
                     </LegStart>
                     <LegEnd>
-                        <StopPointRef>{dest_ref}</StopPointRef>
+                        <siri:StopPointRef>{dest_ref}</siri:StopPointRef>
                     </LegEnd>
                     <ServiceDeparture>
                         <TimetabledTime>{dep_time}</TimetabledTime>
@@ -263,10 +288,10 @@ def _build_direct_fare_request(origin_ref: str, destination_ref: str, requestor_
                 <siri:RequestTimestamp>{datetime.now().isoformat()}</siri:RequestTimestamp>
                 <StaticFareRequest>
                     <Origin>
-                        <StopPointRef>{origin_ref}</StopPointRef>
+                        <siri:StopPointRef>{origin_ref}</siri:StopPointRef>
                     </Origin>
                     <Destination>
-                        <StopPointRef>{destination_ref}</StopPointRef>
+                        <siri:StopPointRef>{destination_ref}</siri:StopPointRef>
                     </Destination>
                     <DepartureTime>{dep_time}</DepartureTime>
                 </StaticFareRequest>
@@ -294,9 +319,13 @@ def _parse_trip_response(xml_text: str) -> list[dict]:
     for trip_result in _find_all_elements(root, "TripResult"):
         trip = {"legs": [], "summary": ""}
 
-        for leg in _find_all_elements(trip_result, "TripLeg"):
+        # OJP 2.0 responses use <Leg> inside <Trip>; older profiles use <TripLeg>
+        legs_found = _find_all_elements(trip_result, "TripLeg") + _find_all_elements(
+            trip_result, "Leg"
+        )
+        for leg in legs_found:
             leg_data = _extract_leg(leg)
-            if leg_data:
+            if leg_data and (leg_data["origin_ref"] or leg_data["dest_ref"]):
                 trip["legs"].append(leg_data)
 
         # Zusammenfassung
@@ -317,8 +346,16 @@ def _extract_leg(leg_element: ET.Element) -> dict | None:
         leg_element, "LegStart", "Name"
     )
     dest_name = _find_text(leg_element, "LegEnd") or _find_deep_text(leg_element, "LegEnd", "Name")
-    origin_ref = _find_deep_text(leg_element, "LegStart", "StopPointRef") or ""
-    dest_ref = _find_deep_text(leg_element, "LegEnd", "StopPointRef") or ""
+    origin_ref = (
+        _find_deep_text(leg_element, "LegStart", "StopPointRef")
+        or _find_deep_text(leg_element, "LegBoard", "StopPointRef")
+        or ""
+    )
+    dest_ref = (
+        _find_deep_text(leg_element, "LegEnd", "StopPointRef")
+        or _find_deep_text(leg_element, "LegAlight", "StopPointRef")
+        or ""
+    )
     departure = _find_deep_text(leg_element, "ServiceDeparture", "TimetabledTime") or ""
     arrival = _find_deep_text(leg_element, "ServiceArrival", "TimetabledTime") or ""
     line = _find_text(leg_element, "PublishedLineName") or _find_text(leg_element, "Name") or ""

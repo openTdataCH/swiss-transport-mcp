@@ -163,73 +163,124 @@ def _format_formation(
     op_date: str,
     detail_level: str,
 ) -> str:
-    """Formatiert die Formation als lesbaren Text."""
+    """Formatiert die Formation als lesbaren Text.
+
+    Unterstützt das aktuelle formation/v2-Schema (verifiziert live 2026-12-03/04):
+    stop_based -> `formationsAtScheduledStops[]` mit `formationShort` und
+    `scheduledStop`; vehicle_based -> `formations[].formationVehicles[]` mit
+    `vehicleProperties` (inkl. accessibilityProperties/pictoProperties) und
+    `vehicleIdentifier`. Ältere Schlüssel werden als Fallback mitgelesen.
+    """
+    # Fehlerantwort der API kommt mit HTTP 200: {"error": "..."}
+    if isinstance(data, dict) and data.get("error"):
+        return (
+            f"🔍 Keine Formationsdaten für Zug {display_name} "
+            f"({EVU_MAP.get(evu, evu)}) am {op_date}: {data['error']}"
+        )
+
     lines = [
-        f"🚆 Zugformation {display_name} ({EVU_MAP.get(evu, evu)}) am {_format_date(op_date)}:\n"
+        f"🚆 Zugformation {display_name} ({EVU_MAP.get(evu, evu)}) am {_format_date(op_date)}:"
     ]
 
-    # Meta-Informationen
     meta = data.get("trainMetaInformation", {})
-    if meta:
-        train_type = meta.get("trainType", "")
-        line = meta.get("lineText", "")
-        if train_type or line:
-            lines.append(f"  Zugtyp: {train_type} {line}".strip())
-
-    formation_meta = data.get("formationMetaInformation", {})
-    if formation_meta:
-        num_vehicles = formation_meta.get("numberOfVehicles", "?")
-        lines.append(f"  Anzahl Fahrzeuge: {num_vehicles}")
+    journey_meta = data.get("journeyMetaInformation", {})
+    extras = []
+    if meta.get("toCode"):
+        extras.append(f"Richtung Code {meta['toCode']}")
+    if meta.get("runs"):
+        extras.append(f"Kurs {meta['runs']}")
+    if journey_meta.get("SJYID"):
+        extras.append(f"SJYID {journey_meta['SJYID']}")
+    if data.get("vehicleJourneyType"):
+        extras.append(str(data["vehicleJourneyType"]))
+    if extras:
+        lines.append("  " + " | ".join(extras))
+    if data.get("lastUpdate"):
+        lines.append(f"  Stand: {data['lastUpdate']}")
     lines.append("")
 
-    # Stop-based: Formation pro Haltestelle
-    scheduled_stops = data.get("scheduledStops", [])
-    if scheduled_stops:
+    # Stop-based: Formation pro Haltestelle (aktuelles Schema)
+    stops = data.get("formationsAtScheduledStops") or data.get("scheduledStops", [])
+    if stops:
         lines.append("📍 Haltestellen und Formation:")
-        for stop in scheduled_stops:
-            stop_info = _format_stop(stop)
-            lines.append(stop_info)
+        for stop in stops:
+            lines.append(_format_stop(stop))
         lines.append("")
 
-    # Vehicle-based: Details pro Fahrzeug
-    vehicles = data.get("formationVehicles", data.get("vehicles", []))
+    # Formationskurzstring (einmal, aus dem ersten Stop)
+    for stop in stops:
+        short = _formation_short_string(stop)
+        if short:
+            lines.append(f"📐 Formationskurzstring: {short}")
+            lines.append(_explain_formation_string(short))
+            break
+
+    # Vehicle-based: Details pro Fahrzeug (aktuelles Schema)
+    vehicles = _extract_vehicles(data)
     if vehicles and detail_level in ("vehicle_based", "full"):
         lines.append("🚃 Fahrzeugdetails:")
         for v in vehicles:
-            vehicle_info = _format_vehicle(v)
-            lines.append(vehicle_info)
+            lines.append(_format_vehicle(v))
         lines.append("")
 
-    # Formationskurzstring (wenn vorhanden)
-    for stop in scheduled_stops:
-        short_string = stop.get("formationShortString", "")
-        if short_string:
-            lines.append(f"📐 Formationskurzstring: {short_string}")
-            lines.append(_explain_formation_string(short_string))
-            break  # Nur einmal anzeigen
+    # Meta-Information zur Formation (Anzahl Wagen/Sitze/Länge)
+    for form in data.get("formations", []):
+        mi = form.get("metaInformation", {})
+        if mi:
+            parts = []
+            if mi.get("numberVehicles"):
+                parts.append(f"{mi['numberVehicles']} Fahrzeuge")
+            if mi.get("numberSeats"):
+                parts.append(f"{mi['numberSeats']} Sitzplätze")
+            if mi.get("length"):
+                parts.append(f"{mi['length']} m")
+            if parts:
+                lines.append("📏 " + ", ".join(parts))
+                lines.append("")
+        break
 
-    # Zusammenfassung der Ausstattung
+    # Zusammenfassung der Ausstattung (Amenities + Accessibility + Piktos)
     all_amenities = _collect_amenities(data)
     if all_amenities:
         lines.append("\n🎯 Ausstattung in diesem Zug:")
         for amenity in sorted(all_amenities):
-            label = AMENITIES.get(amenity, amenity)
-            lines.append(f"  {label}")
+            lines.append(f"  {amenity}")
 
     return "\n".join(lines)
 
 
+def _formation_short_string(stop: dict) -> str:
+    """Formationskurzstring — neu: verschachtelt unter formationShort."""
+    fs = stop.get("formationShort", {})
+    if isinstance(fs, dict) and fs.get("formationShortString"):
+        return fs["formationShortString"]
+    return stop.get("formationShortString", "") or ""
+
+
+def _extract_vehicles(data: dict) -> list:
+    """Fahrzeuge aus dem aktuellen Schema: formations[].formationVehicles[]."""
+    vehicles = []
+    for form in data.get("formations", []):
+        vehicles.extend(form.get("formationVehicles", []))
+    if not vehicles:
+        vehicles = data.get("formationVehicles", data.get("vehicles", []))
+    return vehicles
+
+
 def _format_stop(stop: dict) -> str:
-    """Formatiert eine Haltestelle."""
-    stop_point = stop.get("stopPoint", {})
+    """Formatiert eine Haltestelle (aktuelles Schema: scheduledStop verschachtelt)."""
+    ss = stop.get("scheduledStop", stop)
+    stop_point = ss.get("stopPoint", {})
     name = stop_point.get("name", "?")
-    stop_point.get("sloid", "")
+    uic = stop_point.get("uic", "")
 
-    stop_time = stop.get("stopTime", {})
-    arr = stop_time.get("arrival", "")
-    dep = stop_time.get("departure", "")
+    stop_time = ss.get("stopTime", {})
+    arr = stop_time.get("arrivalTime") or stop_time.get("arrival", "")
+    dep = stop_time.get("departureTime") or stop_time.get("departure", "")
 
-    track = stop.get("track", {}).get("text", "")
+    track = ss.get("track", "")
+    if isinstance(track, dict):
+        track = track.get("text", "")
 
     time_str = ""
     if arr and dep:
@@ -240,27 +291,126 @@ def _format_stop(stop: dict) -> str:
         time_str = f"an {_format_time(arr)}"
 
     track_str = f" | Gleis {track}" if track else ""
-    short_str = stop.get("formationShortString", "")
+    uic_str = f" (UIC {uic})" if uic else ""
+    stop_type = ss.get("stopType", "")
+    type_str = f" | Typ {stop_type}" if stop_type else ""
+    short_str = _formation_short_string(stop)
     formation_hint = f" | {short_str}" if short_str else ""
 
-    return f"  📍 {name}: {time_str}{track_str}{formation_hint}"
+    return f"  📍 {name}{uic_str}: {time_str}{track_str}{type_str}{formation_hint}"
+
+
+# Menschenlesbare Labels für accessibilityProperties / pictoProperties (neu im v2-Schema)
+ACCESSIBILITY_LABELS = {
+    "wheelchairToilet": "♿ Rollstuhl-WC",
+    "disabledCompartment": "♿ Rollstuhlabteil",
+    "wheelchairAccessibleRestaurant": "♿ Rollstuhl-Restaurant",
+    "foldingRamp": "♿ Klapprampe",
+    "gapBridging": "♿ Spaltüberbrückung",
+    "lowFloorTrolley": "🦽 Niederflur-Einstieg",
+    "bikePlatform": "🚲 Velo-Plattform",
+    "climated": "❄️ Klimatisiert",
+    "emergencyCallSystem": "🚨 Notrufsystem",
+}
+PICTO_LABELS = {
+    "wheelchairPicto": "♿ Rollstuhl",
+    "bikePicto": "🚲 Velo",
+    "businessZonePicto": "💼 Businesszone",
+    "familyZonePicto": "👨‍👩‍👧 Familienzone",
+    "strollerPicto": "🍼 Kinderwagen",
+}
 
 
 def _format_vehicle(vehicle: dict) -> str:
-    """Formatiert ein einzelnes Fahrzeug."""
+    """Formatiert ein einzelnes Fahrzeug (aktuelles Schema: vehicleProperties)."""
     props = vehicle.get("vehicleProperties", vehicle)
-    vehicle_type = props.get("vehicleTypeKI", props.get("type", "?"))
-    order_number = props.get("orderNumber", "?")
+    ident = vehicle.get("vehicleIdentifier", {})
 
-    type_label = VEHICLE_TYPES.get(str(vehicle_type), f"❓ Typ {vehicle_type}")
+    order_number = vehicle.get("position", props.get("orderNumber", "?"))
+    type_label = ident.get("typeCodeName") or props.get("vehicleTypeKI", props.get("type", ""))
+    evn = ident.get("evn", "")
+    type_str = VEHICLE_TYPES.get(str(type_label), f"🚃 {type_label}" if type_label else "🚃 Wagen")
+    evn_str = f" (EVN {evn})" if evn else ""
 
-    amenities_list = props.get("amenities", [])
-    amenities_str = ""
-    if amenities_list:
-        amenity_labels = [AMENITIES.get(a, a) for a in amenities_list]
-        amenities_str = f" | {', '.join(amenity_labels)}"
+    details = []
+    if props.get("number1class"):
+        details.append(f"1. Kl {props['number1class']}")
+    if props.get("number2class"):
+        details.append(f"2. Kl {props['number2class']}")
+    if props.get("numberBikeHooks"):
+        details.append(f"🚲 {props['numberBikeHooks']} Velohaken")
+    if props.get("numberRestaurantSpace"):
+        details.append(f"🍽️ {props['numberRestaurantSpace']} Restaurantplätze")
+    if props.get("numberBeds"):
+        details.append(f"🛏️ {props['numberBeds']} Betten")
+    if props.get("closed"):
+        details.append("🚫 geschlossen")
+    acc = props.get("accessibilityProperties", {})
+    if (
+        acc.get("numberWheelchairSpaces")
+        or acc.get("numberWheelchairSpaces1class")
+        or acc.get("numberWheelchairSpaces2class")
+    ):
+        details.append("♿ Rollstuhlplätze")
+    for key, label in ACCESSIBILITY_LABELS.items():
+        if props.get(key) or acc.get(key):
+            details.append(label)
+    picto = props.get("pictoProperties", {})
+    for key, label in PICTO_LABELS.items():
+        if picto.get(key):
+            details.append(label)
 
-    return f"  Wagen {order_number}: {type_label}{amenities_str}"
+    # Sektoren pro Fahrzeug
+    fvass = vehicle.get("formationVehicleAtScheduledStops", [])
+    if fvass:
+        sectors = sorted(
+            {str(s.get("sectors")) for s in fvass if s.get("sectors") and s["sectors"] != "N/A"}
+        )
+        if sectors:
+            details.append(f"Sektoren {', '.join(sectors)}")
+
+    details_str = (" | " + ", ".join(details)) if details else ""
+    return f"  Wagen {order_number}: {type_str}{evn_str}{details_str}"
+
+
+def _collect_amenities(data: dict) -> set:
+    """Sammelt alle Ausstattungsmerkmale des Zuges (Amenities + Accessibility + Piktos)."""
+    amenities = set()
+    for v in _extract_vehicles(data):
+        props = v.get("vehicleProperties", v)
+        for a in props.get("amenities", []):
+            amenities.add(AMENITIES.get(a, a))
+        acc = props.get("accessibilityProperties", {})
+        if acc.get("wheelchairToilet"):
+            amenities.add("♿ Rollstuhl-WC")
+        if acc.get("disabledCompartment"):
+            amenities.add("♿ Rollstuhlabteil")
+        if acc.get("wheelchairAccessibleRestaurant"):
+            amenities.add("♿ Rollstuhl-Restaurant")
+        if (
+            (acc.get("numberWheelchairSpaces") or 0) > 0
+            or acc.get("numberWheelchairSpaces1class")
+            or acc.get("numberWheelchairSpaces2class")
+        ):
+            amenities.add("♿ Rollstuhlplätze")
+        sp = acc.get("wheelchairSymbolProperties", {})
+        if sp.get("foldingRamp"):
+            amenities.add("♿ Klapprampe")
+        if sp.get("gapBridging"):
+            amenities.add("♿ Spaltüberbrückung")
+        picto = props.get("pictoProperties", {})
+        for key, label in PICTO_LABELS.items():
+            if picto.get(key):
+                amenities.add(label)
+        if props.get("numberBikeHooks"):
+            amenities.add("🚲 Velohaken")
+        if props.get("numberRestaurantSpace"):
+            amenities.add("🍽️ Restaurant")
+        if props.get("climated"):
+            amenities.add("❄️ Klimatisiert")
+        if props.get("lowFloorTrolley"):
+            amenities.add("🦽 Niederflur")
+    return amenities
 
 
 def _explain_formation_string(short: str) -> str:
@@ -303,19 +453,6 @@ def _explain_formation_string(short: str) -> str:
         explanation_parts.append("  🚫 Teilweise geschlossene Wagen")
 
     return "\n".join(explanation_parts) if explanation_parts else ""
-
-
-def _collect_amenities(data: dict) -> set:
-    """Sammelt alle verfügbaren Ausstattungsmerkmale im gesamten Zug."""
-    amenities = set()
-
-    for key in ("formationVehicles", "vehicles"):
-        for v in data.get(key, []):
-            props = v.get("vehicleProperties", v)
-            for a in props.get("amenities", []):
-                amenities.add(a)
-
-    return amenities
 
 
 def _format_time(time_str: str) -> str:
