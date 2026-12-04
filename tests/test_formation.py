@@ -3,8 +3,6 @@ response schema (captured live 2026-12-03/04; raw JSON in
 transport_mcp_test/generated/ojp_probe/form_*_stop.json / form_*_vehicle.json).
 Pure/offline."""
 
-import json
-
 from swiss_transport_mcp.formation import (
     _collect_amenities,
     _extract_vehicles,
@@ -48,11 +46,18 @@ VEHICLE_BASED = {
                         "number2class": 109,
                         "numberBikeHooks": 4,
                         "climated": True,
-                        "accessibilityProperties": {"disabledCompartment": True, "wheelchairToilet": False},
+                        "accessibilityProperties": {
+                            "disabledCompartment": True,
+                            "wheelchairToilet": False,
+                        },
                         "pictoProperties": {"bikePicto": True, "wheelchairPicto": True},
                     },
                     "formationVehicleAtScheduledStops": [
-                        {"sectors": "B", "track": "3", "stopPoint": {"name": "Zürich HB", "uic": 8503000}}
+                        {
+                            "sectors": "B",
+                            "track": "3",
+                            "stopPoint": {"name": "Zürich HB", "uic": 8503000},
+                        }
                     ],
                 }
             ],
@@ -65,7 +70,9 @@ VEHICLE_BASED = {
 
 
 def test_error_body_is_handled():
-    out = _format_formation({"error": "No realtime formation data found."}, "738", "SBBP", "2026-12-04", "stop_based")
+    out = _format_formation(
+        {"error": "No realtime formation data found."}, "738", "SBBP", "2026-12-04", "stop_based"
+    )
     assert "738" in out and "No realtime formation data found." in out
 
 

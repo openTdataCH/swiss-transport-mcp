@@ -298,7 +298,8 @@ def _extract_disruption(element: ET.Element, lang: str) -> dict | None:
         result["scope"] = scope
     if len(periods) > 1:
         result["validity_periods"] = [
-            f"{_format_datetime(s) or '?'} – {_format_datetime(e) or 'unbekannt'}" for s, e in periods
+            f"{_format_datetime(s) or '?'} – {_format_datetime(e) or 'unbekannt'}"
+            for s, e in periods
         ]
     if conditions:
         result["conditions"] = ", ".join(conditions)

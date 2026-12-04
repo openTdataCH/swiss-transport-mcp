@@ -203,6 +203,25 @@ mcp = MCPServer(
 )
 
 
+def _localized(value: Any, prefer: str = "de") -> str:
+    """CKAN liefert title/description/notes oft als lokalisiertes Dict
+    ({"de": ..., "en": ...}). In eine Zeichenkette normalisieren, damit die
+    getypten Output-Modelle (str) nicht an der Validierung scheitern und die
+    Felder nicht als null zurückkommen (fork issue #6)."""
+    if isinstance(value, dict):
+        for lang in (prefer, "de", "en", "fr", "it"):
+            v = value.get(lang)
+            if isinstance(v, str) and v:
+                return v
+        for v in value.values():
+            if isinstance(v, str) and v:
+                return v
+        return ""
+    if value is None:
+        return ""
+    return str(value)
+
+
 def _check_api(api_name: str, env_var: str) -> str | None:
     """Prüft ob ein API-Key konfiguriert ist."""
     key = os.environ.get(env_var)
@@ -846,11 +865,12 @@ async def transport_search_datasets(params: DatasetSearchInput) -> DatasetSearch
 
         datasets = []
         for pkg in api_client.ckan_results(result):
+            org = pkg.get("organization") or {}
             ds: dict[str, Any] = {
                 "id": pkg.get("name"),
-                "title": pkg.get("title"),
-                "description": (pkg.get("notes", "") or "")[:300],
-                "organization": pkg.get("organization", {}).get("title", ""),
+                "title": _localized(pkg.get("title")),
+                "description": _localized(pkg.get("notes"))[:300],
+                "organization": _localized(org.get("title")) if isinstance(org, dict) else str(org),
                 "formats": list(
                     {
                         r.get("format", "").upper()
@@ -911,7 +931,7 @@ async def transport_get_dataset(params: DatasetDetailInput) -> DatasetDetailResu
         for r in pkg.get("resources", []):
             resources.append(
                 {
-                    "name": r.get("name") or r.get("description", ""),
+                    "name": _localized(r.get("name")) or _localized(r.get("description")),
                     "format": r.get("format", ""),
                     "url": r.get("url", ""),
                     "size": r.get("size"),
@@ -919,12 +939,13 @@ async def transport_get_dataset(params: DatasetDetailInput) -> DatasetDetailResu
                 }
             )
 
+        org = pkg.get("organization") or {}
         return DatasetDetailResult(
             id=pkg.get("name"),
-            title=pkg.get("title"),
-            description=pkg.get("notes", ""),
-            organization=pkg.get("organization", {}).get("title", ""),
-            license=pkg.get("license_title", ""),
+            title=_localized(pkg.get("title")),
+            description=_localized(pkg.get("notes")),
+            organization=_localized(org.get("title")) if isinstance(org, dict) else str(org),
+            license=_localized(pkg.get("license_title")),
             tags=[t.get("name") for t in pkg.get("tags", [])],
             last_modified=pkg.get("metadata_modified", ""),
             url=f"https://data.opentransportdata.swiss/dataset/{pkg.get('name')}",
@@ -1116,7 +1137,11 @@ async def get_ticket_price(
     Hinweis: Für verbindliche Preise immer sbb.ch oder den Schalter konsultieren.
     """
     # OJP Fare is part of OJP 2.0: any OJP key may serve it (see _build_ext_client)
-    if not (os.environ.get("OJP_FARE_API_KEY") or os.environ.get("TRANSPORT_OJP_API_KEY") or os.environ.get("TRANSPORT_API_KEY")):
+    if not (
+        os.environ.get("OJP_FARE_API_KEY")
+        or os.environ.get("TRANSPORT_OJP_API_KEY")
+        or os.environ.get("TRANSPORT_API_KEY")
+    ):
         return _check_api("OJP Fare Preisauskunft", "OJP_FARE_API_KEY") or "not configured"
 
     client = _get_ext_client()
