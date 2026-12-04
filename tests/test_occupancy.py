@@ -20,8 +20,14 @@ def _make_zip(date: str, operator: str, payload: dict) -> bytes:
 
 
 def test_section_forecasts_supports_new_and_legacy_key():
-    section_new = {"expectedDepartureOccupancies": [{"fareClass": "secondClass", "occupancyLevel": "full"}]}
-    section_old = {"expectedDepartureOccupancy": [{"fareClass": "secondClass", "occupancyLevel": "lowOccupancy"}]}
+    section_new = {
+        "expectedDepartureOccupancies": [{"fareClass": "secondClass", "occupancyLevel": "full"}]
+    }
+    section_old = {
+        "expectedDepartureOccupancy": [
+            {"fareClass": "secondClass", "occupancyLevel": "lowOccupancy"}
+        ]
+    }
     assert occ._section_forecasts(section_new)[0]["occupancyLevel"] == "full"
     assert occ._section_forecasts(section_old)[0]["occupancyLevel"] == "lowOccupancy"
     assert occ._section_forecasts({}) == []
@@ -91,15 +97,21 @@ def test_zip_member_extraction(monkeypatch):
 
     import asyncio
 
-    data = asyncio.run(occ._fetch_occupancy_from_zip("https://example.invalid/occ.zip", "82", "2026-12-03"))
+    data = asyncio.run(
+        occ._fetch_occupancy_from_zip("https://example.invalid/occ.zip", "82", "2026-12-03")
+    )
     assert data is not None
     assert data["trains"][0]["trainNumber"] == 2355
     # second call served from the member cache (no HTTP)
-    data2 = asyncio.run(occ._fetch_occupancy_from_zip("https://example.invalid/occ.zip", "82", "2026-12-03"))
+    data2 = asyncio.run(
+        occ._fetch_occupancy_from_zip("https://example.invalid/occ.zip", "82", "2026-12-03")
+    )
     assert data2 == data
     # unknown date -> None
     occ._ZIP_MEMBER_CACHE.clear()
-    missing = asyncio.run(occ._fetch_occupancy_from_zip("https://example.invalid/occ.zip", "82", "2030-01-01"))
+    missing = asyncio.run(
+        occ._fetch_occupancy_from_zip("https://example.invalid/occ.zip", "82", "2030-01-01")
+    )
     assert missing is None
 
 
