@@ -18,6 +18,7 @@ Die Dateien werden täglich aktualisiert. Wir laden sie via CKAN-API
 und cachen sie lokal, um Rate Limits zu schonen.
 """
 
+import json
 from datetime import date
 
 from .api_client import UpstreamSchemaError
@@ -29,13 +30,18 @@ OPERATOR_MAP = {
     "33": "BLS",
     "65": "Thurbo AG",
     "82": "SOB (Schweizerische Südostbahn)",
+    "86": "Zentralbahn (zb)",  # neu im Datensatz seit 2026-01-30
 }
 
 # Auslastungsstufen: maschinenlesbar → menschenlesbar
 OCCUPANCY_LABELS = {
+    # CAPRE-JSON-Schreibweise (alt)
     "lowOccupancy": "🟢 Wenig belegt – genügend Sitzplätze",
+    # SIRI-OccupancyEnumeration (neu im JSON-Dataset seit 2025)
+    "manySeatsAvailable": "🟢 Wenig belegt – viele Sitzplätze frei",
     "fewSeatsAvailable": "🟡 Mässig belegt – noch einzelne Sitzplätze",
     "standingRoomOnly": "🔴 Stark belegt – nur noch Stehplätze",
+    "full": "🔴 Ausgebucht",
     "unknown": "⚪ Keine Prognose verfügbar",
 }
 
@@ -209,35 +215,24 @@ async def _fetch_occupancy_data(
     """
     Lädt die Belegungsdaten für einen Betreiber und Tag.
 
-    Die Daten werden über die CKAN-API als JSON-Ressource geladen.
-    Jede Datei ist benannt nach: {operatorRef}_{operationDate}.json
+    Der Datensatz `occupancy-forecast-json-dataset` wird seit Ende 2025 als
+    EIN ZIP (`occupancyforecastjson.zip`) veröffentlicht mit Einträgen
+    `{operation_date}/operator-{operatorRef}.json` (beobachtet 2026-12-03,
+    93 Tage x 5 Betreiber). Die alte Ablage mit Einzeldateien
+    `{operatorRef}_{operationDate}.json` wird als Fallback weiter unterstützt.
 
-    Da die Dateien gross sein können (mehrere MB für SBB),
-    nutzen wir aggressives Caching (TTL: 5 Minuten).
+    Da das ZIP gross ist (~136 MB), wird der extrahierte JSON-Eintrag lokal
+    gecacht (TTL 300 s).
     """
-    # Die CKAN-API nutzen, um die richtige Ressource zu finden
-    # Format der Dateinamen: z.B. "11_2026-02-28.json"
-
     try:
         result = await client.get(
             "occupancy",
-            path="/action/package_show",
+            path="/package_show",  # CKAN-Gateway: /ckan-api/<action> ohne /action-Praefix
             params={"id": OCCUPANCY_DATASET},
             cache_ttl_override=300,
         )
 
         if isinstance(result, dict) and result.get("success"):
-            # `result.get("result", {}).get("resources", [])` machte aus einer
-            # Strukturänderung eine leere Ressourcenliste: Die Schleife lief
-            # nullmal, die Funktion gab `None` zurück, und der Aufrufer las das
-            # als «für diesen Betreiber und Tag gibt es keine Belegungsdaten»
-            # (FID-006).
-            #
-            # Der Fehler landet im `except Exception` unten und löst damit den
-            # Direkt-URL-Fallback aus — besser als eine leere Schleife, aber die
-            # Stille ist damit nicht beseitigt: Schlägt auch der Fallback fehl,
-            # steht am Ende wieder `None`. Den pauschalen `except`-Zweig zu
-            # schärfen ist eine eigene Änderung und nicht Teil dieses Fixes.
             if "result" not in result:
                 raise UpstreamSchemaError(
                     "CKAN `package_show` (Belegungsdaten): Antwort ohne "
@@ -250,13 +245,21 @@ async def _fetch_occupancy_data(
                     f"`resources`. Vorhanden: {sorted(package) if isinstance(package, dict) else type(package).__name__}."
                 )
             resources = package["resources"]
-            target_name = f"{operator_ref}_{operation_date}"
 
+            # 1) ZIP-Variante (aktuell): ein ZIP mit {date}/operator-{op}.json
+            for resource in resources:
+                url = resource.get("url", "")
+                name = resource.get("name", "")
+                name = name.get("de") if isinstance(name, dict) else name
+                if url.endswith(".zip") or str(name).endswith(".zip"):
+                    return await _fetch_occupancy_from_zip(url, operator_ref, operation_date)
+
+            # 2) Legacy: Einzeldatei {operatorRef}_{operationDate}.json
+            target_name = f"{operator_ref}_{operation_date}"
             for resource in resources:
                 name = resource.get("name", "")
                 url = resource.get("url", "")
                 if target_name in name and url.endswith(".json"):
-                    # Datei direkt herunterladen
                     import httpx
 
                     async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as dl_client:
@@ -282,6 +285,53 @@ async def _fetch_occupancy_data(
         except Exception:
             pass
         return None
+
+
+# Lokaler Cache für extrahierte ZIP-Einträge: (zip_url, date, operator) -> (timestamp, data)
+_ZIP_MEMBER_CACHE: dict[tuple[str, str, str], tuple[float, dict]] = {}
+_ZIP_MEMBER_TTL_S = 300.0
+
+
+async def _fetch_occupancy_from_zip(
+    zip_url: str,
+    operator_ref: str,
+    operation_date: str,
+) -> dict | None:
+    """Extrahiert `{operation_date}/operator-{operator_ref}.json` aus dem ZIP."""
+    import io
+    import time
+    import zipfile
+
+    import httpx
+
+    key = (zip_url, operation_date, operator_ref)
+    now = time.monotonic()
+    cached = _ZIP_MEMBER_CACHE.get(key)
+    if cached and now - cached[0] < _ZIP_MEMBER_TTL_S:
+        return cached[1]
+
+    async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as dl_client:
+        resp = await dl_client.get(zip_url)
+        resp.raise_for_status()
+        payload = resp.content
+
+    member = f"{operation_date}/operator-{operator_ref}.json"
+    with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+        names = zf.namelist()
+        if member not in names:
+            dated = [n for n in names if "/" in n]
+            if dated:
+                # Datums-Pfade vorhanden, aber nicht für dieses Datum -> keine Daten
+                return None
+            # Fallback: flaches ZIP ohne Datum-Pfad
+            candidates = [n for n in names if n.endswith(f"operator-{operator_ref}.json")]
+            if not candidates:
+                return None
+            member = candidates[-1]
+        data = json.loads(zf.read(member).decode("utf-8"))
+
+    _ZIP_MEMBER_CACHE[key] = (now, data)
+    return data
 
 
 def _clean_train_number(raw: str) -> str:
@@ -329,6 +379,17 @@ def _filter_sections(sections: list, dep_lower: str, arr_lower: str) -> list:
     return relevant
 
 
+def _section_forecasts(section: dict) -> list:
+    """Belegungsprognosen eines Abschnitts.
+
+    Schema-Wechsel im Datensatz (beobachtet 2026-12-03): der Schlüssel heisst
+    neu `expectedDepartureOccupancies` (Plural), alt `expectedDepartureOccupancy`.
+    """
+    return section.get("expectedDepartureOccupancies") or section.get(
+        "expectedDepartureOccupancy", []
+    )
+
+
 def _get_worst_occupancy(section: dict) -> str:
     """
     Gibt die schlechteste Auslastung eines Abschnitts zurück.
@@ -337,9 +398,16 @@ def _get_worst_occupancy(section: dict) -> str:
     relevante Info, auch wenn die 1. Klasse noch Platz hat.
     Die meisten Reisenden fahren 2. Klasse.
     """
-    forecasts = section.get("expectedDepartureOccupancy", [])
+    forecasts = _section_forecasts(section)
     worst = "unknown"
-    severity = {"standingRoomOnly": 3, "fewSeatsAvailable": 2, "lowOccupancy": 1, "unknown": 0}
+    severity = {
+        "full": 5,
+        "standingRoomOnly": 4,
+        "fewSeatsAvailable": 3,
+        "manySeatsAvailable": 2,
+        "lowOccupancy": 1,
+        "unknown": 0,
+    }
 
     for fc in forecasts:
         level = fc.get("occupancyLevel", "unknown")
@@ -360,15 +428,22 @@ def _format_occupancy(train: dict, display_name: str, operator_ref: str, op_date
     sections = train.get("sections", [])
     operator = OPERATOR_MAP.get(operator_ref, operator_ref)
 
-    lines = [
-        f"📊 Auslastungsprognose Zug {display_name} ({operator}) am {_format_date(op_date)}:\n"
-    ]
+    header = f"📊 Auslastungsprognose Zug {display_name} ({operator}) am {_format_date(op_date)}"
+    extra = []
+    if train.get("journeyRef"):
+        extra.append(f"JourneyRef {train['journeyRef']}")
+    if train.get("lineRef"):
+        extra.append(f"LineRef {train['lineRef']}")
+    extra = [e for e in extra if not e.endswith("null")]
+    if extra:
+        header += " (" + ", ".join(extra) + ")"
+    lines = [header + ":\n"]
 
     for s in sections:
         dep_time = s.get("departureTime", "?")
         dep_name = s.get("departureStationName", "?")
         dest_name = s.get("destinationStationName", "?")
-        forecasts = s.get("expectedDepartureOccupancy", [])
+        forecasts = _section_forecasts(s)
 
         lines.append(f"  🕐 {dep_time}  {dep_name} → {dest_name}")
 

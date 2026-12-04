@@ -24,7 +24,7 @@
           <UseRealtimeData>full</UseRealtimeData>
           <IncludeLegProjection>false</IncludeLegProjection>
           <IncludeTurnDescription>false</IncludeTurnDescription>
-          <IncludeIntermediateStops>false</IncludeIntermediateStops>
+          <IncludeIntermediateStops>true</IncludeIntermediateStops>
         </Params>
       </OJPTripRequest>
     </siri:ServiceRequest>

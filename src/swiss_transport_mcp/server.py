@@ -68,9 +68,17 @@ def _build_ext_client() -> TransportAPIClient:
     """
     return create_transport_client(
         siri_sx_key=os.environ.get("SIRI_SX_API_KEY"),
+        siri_sx_unplanned_key=os.environ.get("SIRI_SX_UNPLANNED_API_KEY"),
         occupancy_key=os.environ.get("OCCUPANCY_API_KEY"),
         formation_key=os.environ.get("FORMATION_API_KEY"),
-        ojp_fare_key=os.environ.get("OJP_FARE_API_KEY"),
+        # OJP Fare is part of OJP 2.0 (/ojp20, root element version="2.0"):
+        # fall back to the OJP keys like the core client does (api_client.py),
+        # because a dedicated OJP_FARE_API_KEY is often not subscribed to /ojp20.
+        ojp_fare_key=(
+            os.environ.get("TRANSPORT_OJP_API_KEY")
+            or os.environ.get("TRANSPORT_API_KEY")
+            or os.environ.get("OJP_FARE_API_KEY")
+        ),
     )
 
 
@@ -663,7 +671,12 @@ async def transport_departures(params: DeparturesInput) -> DeparturesResult:
 
     Returns:
         Departures with line, destination, scheduled time, real-time time,
-        delay, and platform.
+        delay, and platform. Each departure additionally carries live
+        occupancy per fare class (first_class/second_class), quay
+        accessibility (NameSuffix code -> label), onboard amenities of the
+        service (A__* attribute codes), service refs (journey_ref, line_ref,
+        operator_ref, train_number, operating_day) and the next onward
+        stops of the journey (onward_calls, capped at 10).
     """
     try:
         logger.info("Fetching %ss for stop %s", params.event_type, params.stop_id)
@@ -741,6 +754,14 @@ async def transport_trip_plan(params: TripPlanInput) -> TripPlanResult:
     Returns:
         Trip options, each with legs (individual journey segments),
         total duration, number of transfers, and transport modes used.
+        Each timed leg additionally carries: train_number / line_ref /
+        journey_ref / operator_ref / operating_day (to chain into
+        get_train_composition / get_train_occupancy), onboard amenities
+        (Service/Attribute A__* codes: wifi, business zone, family coach,
+        low-floor, ...), per-call live occupancy (first/second class),
+        quay accessibility (NameSuffix), realtime quays, and the
+        intermediate stops. Each trip carries co2_kg_per_person_km /
+        co2_kg_total (EmissionCO2) when the source provides them.
     """
     try:
         logger.info("Planning trip %s -> %s", params.origin, params.destination)
@@ -942,6 +963,14 @@ async def get_transport_disruptions(
     Liefert Informationen zu Zugausfällen, Verspätungen, Gleisänderungen,
     Streckensperrungen und anderen Betriebsstörungen.
 
+    Fragt beide SIRI-SX Feeds ab, sobald konfiguriert: `/la/siri-sx`
+    (geplant: Baustellen, Events) und `/la/siri-sx-unplanned` (ungeplant:
+    Ausfälle, Verspätungen, Lift-/Rolltreppen-Störungen, fehlende
+    rollstuhlgängige WCs). Jede Meldung enthält Schweregrad, geplanten/
+    ungeplanten Status, Ursache (AlertCause), Auswirkung (Condition),
+    betroffene Linien/Haltestellen inkl. Namen, Gültigkeitszeitraum und
+    Info-Links.
+
     Args:
         filter_text: Suchbegriff zum Filtern (z.B. "Zürich", "S-Bahn", "IC 1",
                      "Bern-Thun"). Leer = alle Störungen.
@@ -955,9 +984,9 @@ async def get_transport_disruptions(
         - S-Bahn Störungen: get_transport_disruptions(filter_text="S-Bahn")
         - Strecke prüfen: get_transport_disruptions(filter_text="Bern")
     """
-    error = _check_api("SIRI-SX Störungsmeldungen", "SIRI_SX_API_KEY")
-    if error:
-        return error
+    # Geplant- und Ungeplant-Feed: einer der beiden Keys genügt.
+    if not (os.environ.get("SIRI_SX_API_KEY") or os.environ.get("SIRI_SX_UNPLANNED_API_KEY")):
+        return _check_api("SIRI-SX Störungsmeldungen", "SIRI_SX_API_KEY")
 
     client = _get_ext_client()
     return await get_disruptions(
@@ -1086,17 +1115,34 @@ async def get_ticket_price(
 
     Hinweis: Für verbindliche Preise immer sbb.ch oder den Schalter konsultieren.
     """
-    error = _check_api("OJP Fare Preisauskunft", "OJP_FARE_API_KEY")
-    if error:
-        return error
+    # OJP Fare is part of OJP 2.0: any OJP key may serve it (see _build_ext_client)
+    if not (os.environ.get("OJP_FARE_API_KEY") or os.environ.get("TRANSPORT_OJP_API_KEY") or os.environ.get("TRANSPORT_API_KEY")):
+        return _check_api("OJP Fare Preisauskunft", "OJP_FARE_API_KEY") or "not configured"
 
     client = _get_ext_client()
     dep_time = departure_time if departure_time else None
 
+    async def _resolve(ref: str) -> str:
+        """Names -> stop id via OJP LocationInformation (PlaceRef needs an id in OJP 2.0)."""
+        if ojp_client.is_stop_ref(ref):
+            return ref
+        xml = ojp_client.build_location_request(query=ref, limit=1)
+        resp = await api_client.ojp_request(xml)
+        locations = ojp_client.parse_location_response(resp)
+        if not locations:
+            raise ValueError(f"No stop found for '{ref}'.")
+        return str(locations[0].get("id") or locations[0].get("stop_id") or "")
+
+    try:
+        origin_ref = await _resolve(origin)
+        dest_ref = await _resolve(destination)
+    except ValueError as e:
+        return f"⚠️ {e}"
+
     return await get_fare_info(
         client,
-        origin=origin,
-        destination=destination,
+        origin=origin_ref,
+        destination=dest_ref,
         departure_time=dep_time,
         traveller_class=travel_class,
     )
@@ -1206,7 +1252,8 @@ async def check_transport_api_status() -> str:
 
     # Extension APIs
     ext_apis = [
-        ("SIRI-SX Störungsmeldungen", "SIRI_SX_API_KEY"),
+        ("SIRI-SX Störungsmeldungen (geplant)", "SIRI_SX_API_KEY"),
+        ("SIRI-SX Störungsmeldungen (ungeplant)", "SIRI_SX_UNPLANNED_API_KEY"),
         ("Belegungsprognose", "OCCUPANCY_API_KEY"),
         ("Train Formation Service", "FORMATION_API_KEY"),
         ("OJP Fare Preisauskunft", "OJP_FARE_API_KEY"),
